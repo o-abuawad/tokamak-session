@@ -1,4 +1,4 @@
-# try-tokamak
+# tokamak-session
 
 Install the experimental **Tokamak** KDE Plasma session **side-by-side** in `/opt/tokamak` directly from an official Tokamak KDE Linux ISO — **without** flashing a USB, replacing your OS, or modifying `/usr`.
 
@@ -13,20 +13,20 @@ Install the experimental **Tokamak** KDE Plasma session **side-by-side** in `/op
 2. Run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o-abuawad/try-tokamak/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/o-abuawad/tokamak-session/main/install.sh | bash
 ```
 
 Or pass a specific ISO path:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o-abuawad/try-tokamak/main/install.sh | bash -s -- /path/to/tokamak-kde-linux_*.iso
+curl -fsSL https://raw.githubusercontent.com/o-abuawad/tokamak-session/main/install.sh | bash -s -- /path/to/tokamak-kde-linux_*.iso
 ```
 
 Prefer to inspect before running?
 
 ```bash
-git clone https://github.com/o-abuawad/try-tokamak.git
-cd try-tokamak
+git clone https://github.com/o-abuawad/tokamak-session.git
+cd tokamak-session
 ./install.sh --dry-run   # inspect ISO, check Qt version & library links (no changes)
 ./install.sh             # install /opt/tokamak + login session entry
 ```
@@ -43,7 +43,7 @@ cd try-tokamak
 Log into your normal **Plasma (Wayland)** session first, then:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o-abuawad/try-tokamak/main/uninstall.sh | bash
+curl -fsSL https://raw.githubusercontent.com/o-abuawad/tokamak-session/main/uninstall.sh | bash
 ```
 
 (Pass `--keep-user-assets` to keep the icons, color schemes, and CSS files in `~/.local/share/`.)

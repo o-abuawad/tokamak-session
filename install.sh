@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# try-tokamak: install the isolated /opt/tokamak Wayland session from a Tokamak ISO
+# tokamak-session: install the isolated /opt/tokamak Wayland session from a Tokamak ISO
 # alongside your existing KDE Plasma installation without touching /usr.
 #
 # Does NOT redistribute any Tokamak or KDE binaries. Download the ISO from:
@@ -283,7 +283,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 # Prepare privileged install script
-STAGE_SCRIPT="$(mktemp /tmp/try-tokamak-install.XXXXXX.sh)"
+STAGE_SCRIPT="$(mktemp /tmp/tokamak-session-install.XXXXXX.sh)"
 cat > "$STAGE_SCRIPT" <<EOF
 #!/bin/sh
 set -eu
