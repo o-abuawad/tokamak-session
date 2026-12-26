@@ -60,6 +60,12 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+if [[ "$DRY_RUN" -ne 1 && "${TOKAMAK:-0}" == "1" ]]; then
+    warn "You appear to be logged into the Tokamak session right now."
+    warn "Log out and switch to 'Plasma (Wayland)' before installing or updating."
+    exit 1
+fi
+
 cleanup() {
     local rc=$?
     set +e
@@ -185,6 +191,12 @@ DESKTOP_SRC="$RAW_MNT/usr/share/wayland-sessions/tokamak.desktop"
 [[ -d "$TK_SRC" ]]       || die "Missing $TK_SRC inside tokamak.raw"
 [[ -f "$DESKTOP_SRC" ]]  || die "Missing $DESKTOP_SRC inside tokamak.raw"
 
+if [[ -d "$TK_SRC/share/union/styles/tokamak" ]]; then
+    log "Tokamak visual style: included in this ISO."
+else
+    warn "Tokamak visual style (share/union/styles/tokamak) was NOT found in this ISO."
+fi
+
 # Check Qt version compatibility
 qt_ver() {
     local libdir="$1" f
@@ -209,12 +221,16 @@ if [[ -n "$ISO_QT" && -n "$HOST_QT" && "$ISO_QT" != "$HOST_QT" ]]; then
 fi
 
 # Check whether libKGlobalAccelD shim is needed inside /opt/tokamak/lib/
-# Checks directly against host /usr/lib/libKGlobalAccelD.so.0 so re-installs
-# over an existing /opt/tokamak cannot mask a missing host symbol via RUNPATH.
+# Never overwrite a copy already bundled inside the Tokamak tree (newer ISOs ship
+# a matching libKGlobalAccelD.so.6.8.80 that is newer than the base image copy).
+# When absent, check directly against host /usr/lib/libKGlobalAccelD.so.0 so
+# re-installs over an existing /opt/tokamak cannot mask a missing symbol via RUNPATH.
 NEED_KGLOBALACCELD_SHIM=0
 SHIM_SRC=""
 SHIM_NAME=""
-if [[ -f "$TK_SRC/lib/libkwin.so.6" ]] && {
+if [[ -e "$TK_SRC/lib/libKGlobalAccelD.so.0" ]]; then
+    log "ISO already bundles libKGlobalAccelD inside /opt/tokamak/lib/; skipping shim."
+elif [[ -f "$TK_SRC/lib/libkwin.so.6" ]] && {
     (
         ! [[ -e /usr/lib/libKGlobalAccelD.so.0 ]] && exit 0
         if command -v nm >/dev/null 2>&1; then
