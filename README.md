@@ -4,6 +4,12 @@ Install, verify, update, and remove Niccolò Venerandi's experimental [Tokamak](
 
 This repository contains scripts only. No KDE or Tokamak binaries are redistributed; official builds are fetched from `nicco.love/tokamak/download.json` and Cloudflare R2 (`.raw` images with SHA-256 checksums), or read from a local image you downloaded yourself.
 
+## Screenshots
+
+Running on **CachyOS Linux** (Plasma `6.8.80`, Frameworks `6.34.0`, Qt `6.12.1`, Wayland). Tokamak design by Niccolò Venerandi.
+
+![Tokamak running on CachyOS Linux](screenshots/about-cachyos.png)
+
 ## How it works
 
 The installer supports both upstream image formats:
