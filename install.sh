@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# tokamak-session: install and update the isolated /opt/tokamak Wayland session
-# alongside your existing KDE Plasma installation without touching /usr.
-#
-# Does NOT redistribute any Tokamak or KDE binaries. Official downloads come from:
-#   https://nicco.love/tokamak/#desktop
+# tokamak-session: install, verify, and update /opt/tokamak alongside stock KDE Plasma
+# without touching /usr. Fetches official builds from https://nicco.love/tokamak/#desktop
 set -euo pipefail
 
 DOWNLOAD_JSON_URL="https://nicco.love/tokamak/download.json"
 R2_BASE_URL="https://pub-839752acc89245aba416d6ab3ea4aa2d.r2.dev"
+USER_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/tokamak-session"
-DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/tokamak-session"
+DATA_DIR="${USER_DATA_DIR}/tokamak-session"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 STATE_FILE="/opt/tokamak/.tokamak-session-state"
 TIMER_NAME="tokamak-update-check"
@@ -21,7 +19,6 @@ FORCE=0
 COPY_USER_ASSETS=1
 NOTIFY=0
 STAGE_MODE=""         # "" | logout | on-logout
-KEEP_MOUNT=0
 
 BASE_LOOP=""
 BASE_MNT=""
@@ -30,6 +27,7 @@ EXT_MNT=""
 RAW_LOOP=""
 RAW_MNT=""
 STAGE_SCRIPT=""
+ASSET_SCRIPT=""
 TMP_SHIM_DIR=""
 
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -39,35 +37,27 @@ die()  { printf '\033[1;31m[ERR]\033[0m %s\n' "$*" >&2; exit 1; }
 
 usage() {
     cat <<'EOF'
-Usage: install.sh [OPTIONS] [PATH_TO_TOKAMAK_ISO_OR_RAW]
+Usage: install.sh [OPTIONS] [PATH_TO_TOKAMAK_RAW_OR_ISO]
 
-Installs or updates the self-contained /opt/tokamak desktop session and its
-"Tokamak" login entry in /usr/share/wayland-sessions/tokamak.desktop from
-either a Tokamak KDE Linux ISO (~8.5 GB) or the standalone Tokamak sysext
-.raw image (~545 MB), leaving your stock Plasma session untouched.
-
-If no path is passed in install mode, ~/Downloads/tokamak*.raw or
-~/Downloads/tokamak*.iso is auto-detected.
+Installs or updates /opt/tokamak and /usr/share/wayland-sessions/tokamak.desktop
+from a Tokamak .raw (~545 MB) or KDE Linux ISO (~8.5 GB). Without a path, looks
+for a single ~/Downloads/tokamak*.{raw,iso}.
 
 Commands:
-  --check                Check nicco.love/tokamak for a new build or rebuild (read-only)
-  --verify               Verify installed /opt/tokamak, session entry, Qt ABI, links,
-                         user assets, shadowing overrides, and live session status
-  --report               Print a privacy-redacted Markdown debug report for bug reports
-                         (redirect with: --report > tokamak-report.md)
-  --update               Download the latest tokamak_<version>.raw (~545 MB), verify
-                         SHA-256, and install it (stages for logout swap if inside Tokamak)
-  --enable-auto-check    Enable a systemd user timer that checks for updates and sends
-                         a desktop notification (default OFF; no background downloads)
-  --disable-auto-check   Disable and remove the background update-check timer
+  --check                Check upstream download.json and .raw.sha256 (read-only)
+  --update               Download latest tokamak_<version>.raw (~545 MB) and install/stage
+  --verify               Check /opt/tokamak, desktop entry, Qt ABI, links, assets, overrides
+  --report               Print a redacted Markdown debug report to stdout
+  --enable-auto-check    Enable notify-only systemd user timer (default OFF; every 6h)
+  --disable-auto-check   Disable and remove the update-check timer
 
 Options:
-  --dry-run              Inspect ISO/RAW, check compatibility & links without installing
-  --force                Reinstall/continue even if already up to date or Qt differs
-  --no-user-assets       Skip copying icons/colors/CSS/Look-and-Feel to ~/.local/share/
-  --stage-logout         Inside a Tokamak session: stage update, log out now, auto-swap
-  --stage-on-logout      Inside a Tokamak session: stage update, auto-swap on next logout
-  --notify               With --check: send a desktop notification if an update is ready
+  --dry-run              Check Qt, shims, and links without installing (with --update, still caches .raw)
+  --force                Reinstall even if up to date, or skip Qt mismatch prompt
+  --no-user-assets       Skip copying theme assets into ~/.local/share/
+  --stage-logout         Inside Tokamak: stage update, log out now, swap on exit
+  --stage-on-logout      Inside Tokamak: stage update and swap on next logout
+  --notify               With --check: send desktop notification when an update is ready
   -h, --help             Show this help message
 EOF
 }
@@ -89,9 +79,7 @@ while [[ $# -gt 0 ]]; do
         -h|--help)             usage; exit 0 ;;
         -*)                    die "Unknown option: $1 (try --help)" ;;
         *)
-            if [[ -n "$INPUT_PATH" ]]; then
-                die "Multiple paths specified: '$INPUT_PATH' and '$1'"
-            fi
+            [[ -n "$INPUT_PATH" ]] && die "Multiple paths specified: '$INPUT_PATH' and '$1'"
             INPUT_PATH="$1"
             ;;
     esac
@@ -102,34 +90,28 @@ cleanup() {
     local rc=$?
     set +e
     [[ -n "$STAGE_SCRIPT" && -f "$STAGE_SCRIPT" ]] && rm -f "$STAGE_SCRIPT"
+    [[ -n "$ASSET_SCRIPT" && -f "$ASSET_SCRIPT" ]] && rm -f "$ASSET_SCRIPT"
     [[ -n "$TMP_SHIM_DIR" && -d "$TMP_SHIM_DIR" ]] && rm -rf "$TMP_SHIM_DIR"
-    if [[ "$KEEP_MOUNT" -eq 0 ]]; then
-        if [[ -n "$RAW_LOOP" ]]; then
-            udisksctl unmount -b "$RAW_LOOP" >/dev/null 2>&1 || true
-            udisksctl loop-delete -b "$RAW_LOOP" >/dev/null 2>&1 || true
+    for loop_dev in "$RAW_LOOP" "$EXT_LOOP" "$BASE_LOOP"; do
+        if [[ -n "$loop_dev" ]]; then
+            udisksctl unmount -b "$loop_dev" >/dev/null 2>&1 || true
+            udisksctl loop-delete -b "$loop_dev" >/dev/null 2>&1 || true
         fi
-        if [[ -n "$EXT_LOOP" ]]; then
-            udisksctl unmount -b "$EXT_LOOP" >/dev/null 2>&1 || true
-            udisksctl loop-delete -b "$EXT_LOOP" >/dev/null 2>&1 || true
-        fi
-        if [[ -n "$BASE_LOOP" ]]; then
-            udisksctl unmount -b "$BASE_LOOP" >/dev/null 2>&1 || true
-            udisksctl loop-delete -b "$BASE_LOOP" >/dev/null 2>&1 || true
-        fi
-    fi
+    done
     exit "$rc"
 }
 trap cleanup EXIT
+
+# POSIX single-quote helper (safe under dash and with spaces or '$' in paths)
+sh_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
 
 run_privileged() {
     local script="$1"
     if [[ -t 0 || -t 1 ]] && command -v sudo >/dev/null 2>&1; then
         if ! sudo sh "$script"; then
-            if command -v pkexec >/dev/null 2>&1; then
-                pkexec sh "$script"
-            else
-                die "Privilege elevation failed."
-            fi
+            command -v pkexec >/dev/null 2>&1 && pkexec sh "$script" || die "Privilege elevation failed."
         fi
     elif command -v pkexec >/dev/null 2>&1; then
         pkexec sh "$script"
@@ -140,19 +122,19 @@ run_privileged() {
     fi
 }
 
-# Read a key=value line from the installed state file (if present)
+# Read a key=value entry from /opt/tokamak/.tokamak-session-state
 read_state() {
     local key="$1"
     [[ -f "$STATE_FILE" ]] || return 0
     sed -n "s/^${key}=//p" "$STATE_FILE" | head -n 1 || true
 }
 
-# Fetch latest version, built timestamp, fixes_in, raw URL, raw sha256, and raw size (MB)
+# Fetch latest version, build timestamp, fix count, .raw URL, SHA-256, and size (MB)
 fetch_remote_meta() {
     command -v curl >/dev/null 2>&1 || die "Required command not found: curl"
     command -v python3 >/dev/null 2>&1 || die "Required command not found: python3"
 
-    local json
+    local json sha_line
     json="$(curl -fsSL --max-time 20 "$DOWNLOAD_JSON_URL")" || die "Failed to fetch $DOWNLOAD_JSON_URL"
     REMOTE_META="$(python3 - "$json" <<'PY'
 import json, sys
@@ -172,10 +154,9 @@ PY
     REMOTE_RAW_URL="${R2_BASE_URL}/tokamak_${REMOTE_VERSION}.raw"
     REMOTE_SHA_URL="${REMOTE_RAW_URL}.sha256"
 
-    local sha_line
     sha_line="$(curl -fsSL --max-time 20 "$REMOTE_SHA_URL")" || die "Failed to fetch $REMOTE_SHA_URL"
     REMOTE_SHA256="$(printf '%s\n' "$sha_line" | awk '{print $1}' | head -n 1)"
-    [[ "$REMOTE_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid SHA-256 received from $REMOTE_SHA_URL: $sha_line"
+    [[ "$REMOTE_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid SHA-256 from $REMOTE_SHA_URL: $sha_line"
 
     REMOTE_RAW_BYTES="$(curl -fsSLI --max-time 20 "$REMOTE_RAW_URL" 2>/dev/null \
         | awk -F': ' 'tolower($1)=="content-length"{gsub(/\r/,"",$2); val=$2} END{print val}' || true)"
@@ -186,22 +167,25 @@ PY
     fi
 }
 
-# Detect host library directory across Arch (/usr/lib), Fedora/openSUSE (/usr/lib64),
-# and Debian/Ubuntu (/usr/lib/x86_64-linux-gnu).
+# Detect host libdir across Arch (/usr/lib), Debian/Ubuntu (/usr/lib/x86_64-linux-gnu), and Fedora (/usr/lib64)
 detect_host_libdir() {
-    local d
+    local d match
+    shopt -s nullglob
     for d in /usr/lib /usr/lib/x86_64-linux-gnu /usr/lib64; do
-        if ls "$d"/libQt6Core.so.6.*.* >/dev/null 2>&1; then
+        match=("$d"/libQt6Core.so.6.*.*)
+        if [[ ${#match[@]} -gt 0 ]]; then
+            shopt -u nullglob
             printf '%s' "$d"
             return 0
         fi
     done
+    shopt -u nullglob
     printf '/usr/lib'
 }
 
 find_host_lib() {
     local soname="$1" d
-    for d in "$(detect_host_libdir)" /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib; do
+    for d in "$(detect_host_libdir)" /usr/lib /usr/lib/x86_64-linux-gnu /usr/lib64; do
         if [[ -e "$d/$soname" ]]; then
             printf '%s' "$d/$soname"
             return 0
@@ -211,12 +195,26 @@ find_host_lib() {
 }
 
 qt_ver() {
-    local libdir="$1" f
-    f="$(ls "$libdir"/libQt6Core.so.6.*.* 2>/dev/null | head -n 1 || true)"
-    [[ -n "$f" ]] && basename "$f" | sed 's/^libQt6Core\.so\.//'
+    local libdir="$1" f matches
+    shopt -s nullglob
+    matches=("$libdir"/libQt6Core.so.6.*.*)
+    shopt -u nullglob
+    [[ ${#matches[@]} -gt 0 ]] || return 0
+    f="${matches[0]##*/}"
+    printf '%s' "${f#libQt6Core.so.}"
 }
 
-# Link check helper
+list_matching_libs() {
+    local pattern="$1" out="" f
+    shopt -s nullglob
+    for f in $pattern; do
+        out+="${out:+,}${f##*/}"
+    done
+    shopt -u nullglob
+    printf '%s' "${out:-none}"
+}
+
+# Verify shared-library links across core binaries and Union plugins
 check_links() {
     local prefix="$1" ldpath="$2" fail=0 f errs
     for f in \
@@ -246,16 +244,16 @@ check_links() {
     return "$fail"
 }
 
-# Reusable helper to enable the notify-only systemd user timer
+# Install and enable the notify-only systemd user timer
 enable_auto_check() {
     command -v systemctl >/dev/null 2>&1 || die "systemctl is required for --enable-auto-check."
     command -v curl >/dev/null 2>&1 || die "curl is required for --enable-auto-check."
     mkdir -p "$DATA_DIR" "$SYSTEMD_USER_DIR" "$CACHE_DIR"
 
-    # Copy script to a stable path so the timer keeps working even if run from curl/temp
-    SELF_PATH="$(readlink -f "${BASH_SOURCE[0]:-$0}")"
-    if [[ -f "$SELF_PATH" ]]; then
-        install -m 755 "$SELF_PATH" "$DATA_DIR/install.sh"
+    # Guard against curl | bash where $0 can resolve to /usr/bin/bash
+    local self_src="${BASH_SOURCE[0]:-}"
+    if [[ -n "$self_src" && -f "$self_src" && "$self_src" != /dev/fd/* ]]; then
+        install -m 755 "$(readlink -f "$self_src")" "$DATA_DIR/install.sh"
     else
         curl -fsSL -o "$DATA_DIR/install.sh" \
             "https://raw.githubusercontent.com/o-abuawad/tokamak-session/main/install.sh"
@@ -288,7 +286,7 @@ EOF
     systemctl --user daemon-reload
     systemctl --user enable --now "${TIMER_NAME}.timer"
     ok "Enabled ${TIMER_NAME}.timer (checks 2 min after login and every 6 hours)."
-    log "Notifications only — no background downloads. Run '$DATA_DIR/install.sh --update' when notified."
+    log "Notifications only (no background downloads). Run '$DATA_DIR/install.sh --update' when notified."
 }
 
 # --- Timer enable / disable ---------------------------------------------------
@@ -298,9 +296,7 @@ if [[ "$MODE" == "enable-timer" ]]; then
 fi
 
 if [[ "$MODE" == "disable-timer" ]]; then
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl --user disable --now "${TIMER_NAME}.timer" >/dev/null 2>&1 || true
-    fi
+    command -v systemctl >/dev/null 2>&1 && systemctl --user disable --now "${TIMER_NAME}.timer" >/dev/null 2>&1 || true
     rm -f "$SYSTEMD_USER_DIR/${TIMER_NAME}.service" "$SYSTEMD_USER_DIR/${TIMER_NAME}.timer"
     rm -rf "$DATA_DIR"
     command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload || true
@@ -308,7 +304,7 @@ if [[ "$MODE" == "disable-timer" ]]; then
     exit 0
 fi
 
-# --- Verify mode (read-only, safe inside or outside Tokamak) ------------------
+# --- Verify mode (read-only) --------------------------------------------------
 if [[ "$MODE" == "verify" ]]; then
     VFAIL=0
     log "Verifying Tokamak installation..."
@@ -323,7 +319,7 @@ if [[ "$MODE" == "verify" ]]; then
         log "Installed build state:"
         sed 's/^/    /' "$STATE_FILE"
     else
-        warn "No .tokamak-session-state found (pre-updater install; run --update once to record checksum)."
+        warn "No .tokamak-session-state found (run --update once to record checksum)."
     fi
 
     DESKTOP_ENTRY="/usr/share/wayland-sessions/tokamak.desktop"
@@ -354,40 +350,44 @@ if [[ "$MODE" == "verify" ]]; then
     if [[ -n "$TK_QT" && -n "$HOST_QT" && "$TK_QT" == "$HOST_QT" ]]; then
         ok "Qt version match: Tokamak $TK_QT == Host $HOST_QT ($HOST_LIBDIR)"
     else
-        warn "Qt version mismatch — Tokamak: ${TK_QT:-unknown}, Host: ${HOST_QT:-unknown} ($HOST_LIBDIR)"
+        warn "Qt version mismatch (Tokamak: ${TK_QT:-unknown}, Host: ${HOST_QT:-unknown} in $HOST_LIBDIR)"
         VFAIL=1
     fi
 
     log "Checking core binary and Union plugin links..."
     command -v ldd >/dev/null 2>&1 || die "Required command not found: ldd"
-    if ! check_links /opt/tokamak /opt/tokamak/lib; then
-        VFAIL=1
-    fi
+    check_links /opt/tokamak /opt/tokamak/lib || VFAIL=1
 
     log "Checking user-space theme assets and overrides..."
     for asset in \
-        "$HOME/.local/share/icons/tokamak" \
-        "$HOME/.local/share/color-schemes/TokamakDark.colors" \
-        "$HOME/.local/share/plasma/desktoptheme/union" \
-        "$HOME/.local/share/plasma/look-and-feel/org.kde.tokamakdark.desktop" \
-        "$HOME/.local/share/union/styles/tokamak"
+        "$USER_DATA_DIR/icons/tokamak" \
+        "$USER_DATA_DIR/plasma/desktoptheme/union" \
+        "$USER_DATA_DIR/union/styles/tokamak"
     do
-        if [[ -e "$asset" ]]; then
-            ok "$asset"
-        else
-            warn "Missing user asset (run without --no-user-assets if desired): $asset"
-        fi
+        [[ -e "$asset" ]] && ok "$asset" || warn "Missing user asset (skipped with --no-user-assets): $asset"
     done
 
-    if [[ -d "$HOME/.local/share/plasma/shells/org.kde.plasma.desktop" ]]; then
-        warn "Shadowing shell override detected: $HOME/.local/share/plasma/shells/org.kde.plasma.desktop"
+    if [[ -f "$USER_DATA_DIR/color-schemes/TokamakDark.colors" || -f "$USER_DATA_DIR/color-schemes/TokamakLight.colors" ]]; then
+        ok "$USER_DATA_DIR/color-schemes/Tokamak*.colors"
+    else
+        warn "Missing Tokamak color schemes in $USER_DATA_DIR/color-schemes/"
+    fi
+
+    if [[ -d "$USER_DATA_DIR/plasma/look-and-feel/org.kde.tokamakdark.desktop" || -d "$USER_DATA_DIR/plasma/look-and-feel/org.kde.tokamak.desktop" ]]; then
+        ok "$USER_DATA_DIR/plasma/look-and-feel/org.kde.tokamak*.desktop"
+    else
+        warn "Missing Tokamak Look-and-Feel packages in $USER_DATA_DIR/plasma/look-and-feel/"
+    fi
+
+    if [[ -d "$USER_DATA_DIR/plasma/shells/org.kde.plasma.desktop" ]]; then
+        warn "Shadowing shell override detected: $USER_DATA_DIR/plasma/shells/org.kde.plasma.desktop"
         warn "This can override Tokamak's Panel.qml and break fullscreen panel hiding."
     else
-        ok "No shadowing shell override in ~/.local/share/plasma/shells/"
+        ok "No shadowing shell override in $USER_DATA_DIR/plasma/shells/"
     fi
 
     if [[ "${TOKAMAK:-0}" == "1" ]]; then
-        log "Live Tokamak session detected — checking running processes..."
+        log "Live Tokamak session detected; checking running processes..."
         for proc in kwin_wayland plasmashell; do
             pid="$(pidof "$proc" 2>/dev/null | awk '{print $1}' || true)"
             if [[ -n "$pid" ]]; then
@@ -406,24 +406,23 @@ if [[ "$MODE" == "verify" ]]; then
         if systemctl --user is-enabled "${TIMER_NAME}.timer" >/dev/null 2>&1; then
             ok "Update-check timer: enabled"
         else
-            log "Update-check timer: disabled (enable anytime with --enable-auto-check)"
+            log "Update-check timer: disabled (enable with --enable-auto-check)"
         fi
     fi
 
     if [[ "$VFAIL" -eq 0 ]]; then
-        ok "Verification passed — Tokamak looks good to go!"
+        ok "Verification passed."
         exit 0
-    else
-        warn "Verification found one or more issues above."
-        exit 1
     fi
+    warn "Verification found one or more issues above."
+    exit 1
 fi
 
-# --- Debug report mode (read-only, privacy-redacted Markdown) -----------------
+# --- Debug report mode (read-only, redacted Markdown) -------------------------
 if [[ "$MODE" == "report" ]]; then
     redact() {
         local u
-        u="$(id -un 2>/dev/null || echo "")"
+        u="$(id -un 2>/dev/null || true)"
         python3 -c '
 import sys
 home, user = sys.argv[1], sys.argv[2]
@@ -438,14 +437,14 @@ sys.stdout.write(data)
     }
 
     HOST_LIBDIR="$(detect_host_libdir)"
+    HOST_QT_R="$(qt_ver "$HOST_LIBDIR")"
+    TK_QT_R="$(qt_ver /opt/tokamak/lib)"
     {
         echo "## tokamak-session debug report"
         echo ""
         echo "### System"
         echo '```text'
-        if [[ -r /etc/os-release ]]; then
-            grep -E '^(PRETTY_NAME|ID|VERSION_ID)=' /etc/os-release || true
-        fi
+        [[ -r /etc/os-release ]] && grep -E '^(PRETTY_NAME|ID|VERSION_ID)=' /etc/os-release || true
         echo "kernel=$(uname -r)"
         echo "arch=$(uname -m)"
         if grep -qw erofs /proc/filesystems 2>/dev/null; then
@@ -459,7 +458,7 @@ sys.stdout.write(data)
         echo "desktop_session=${DESKTOP_SESSION:-unknown}"
         echo "TOKAMAK=${TOKAMAK:-0}"
         echo "host_libdir=$HOST_LIBDIR"
-        echo "host_qt=$(qt_ver "$HOST_LIBDIR" || echo unknown)"
+        echo "host_qt=${HOST_QT_R:-unknown}"
         echo '```'
         echo ""
 
@@ -473,10 +472,10 @@ sys.stdout.write(data)
             else
                 echo "state_file=missing"
             fi
-            echo "tokamak_qt=$(qt_ver /opt/tokamak/lib || echo unknown)"
+            echo "tokamak_qt=${TK_QT_R:-unknown}"
             echo "tokamak_style=$(test -d /opt/tokamak/share/union/styles/tokamak && echo present || echo missing)"
-            echo "bundled_kglobalacceld=$(ls /opt/tokamak/lib/libKGlobalAccelD.so.*.* 2>/dev/null | xargs -r basename -a | paste -sd, - || echo none)"
-            echo "bundled_kconfigwidgets=$(ls /opt/tokamak/lib/libKF6ConfigWidgets.so.6.*.* 2>/dev/null | xargs -r basename -a | paste -sd, - || echo none)"
+            echo "bundled_kglobalacceld=$(list_matching_libs '/opt/tokamak/lib/libKGlobalAccelD.so.*.*')"
+            echo "bundled_kconfigwidgets=$(list_matching_libs '/opt/tokamak/lib/libKF6ConfigWidgets.so.6.*.*')"
         else
             echo "opt_tokamak=missing"
         fi
@@ -487,7 +486,7 @@ sys.stdout.write(data)
         else
             echo "desktop_entry=missing"
         fi
-        echo "shadow_shell_override=$(test -d "$HOME/.local/share/plasma/shells/org.kde.plasma.desktop" && echo YES_WARNING || echo no)"
+        echo "shadow_shell_override=$(test -d "$USER_DATA_DIR/plasma/shells/org.kde.plasma.desktop" && echo YES_WARNING || echo no)"
         if [[ "${TOKAMAK:-0}" == "1" ]]; then
             for proc in kwin_wayland plasmashell; do
                 pid="$(pidof "$proc" 2>/dev/null | awk '{print $1}' || true)"
@@ -499,12 +498,8 @@ sys.stdout.write(data)
 
         echo "### Tools"
         echo '```text'
-        for t in bash python3 curl sha256sum udisksctl ldd nm systemd-run loginctl runuser notify-send sudo pkexec kreadconfig6; do
-            if command -v "$t" >/dev/null 2>&1; then
-                echo "$t=ok"
-            else
-                echo "$t=MISSING"
-            fi
+        for t in bash python3 curl sha256sum udisksctl ldd nm systemd-run loginctl runuser qdbus6 notify-send sudo pkexec kreadconfig6; do
+            command -v "$t" >/dev/null 2>&1 && echo "$t=ok" || echo "$t=MISSING"
         done
         echo '```'
         echo ""
@@ -525,16 +520,13 @@ sys.stdout.write(data)
         else
             echo "kreadconfig6=missing"
         fi
-        if command -v systemctl >/dev/null 2>&1; then
-            echo "update_timer=$(systemctl --user is-enabled "${TIMER_NAME}.timer" 2>/dev/null || echo disabled)"
-        fi
+        command -v systemctl >/dev/null 2>&1 && echo "update_timer=$(systemctl --user is-enabled "${TIMER_NAME}.timer" 2>/dev/null || echo disabled)"
         echo '```'
         echo ""
 
         echo "### Link Check"
         echo '```text'
         if [[ -d /opt/tokamak ]] && command -v ldd >/dev/null 2>&1; then
-            # Strip ANSI color codes for clean Markdown paste
             check_links /opt/tokamak /opt/tokamak/lib 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' || true
         else
             echo "skipped (missing /opt/tokamak or ldd)"
@@ -559,7 +551,7 @@ sys.stdout.write(data)
     exit 0
 fi
 
-# --- Check mode (read-only, safe inside Tokamak) ------------------------------
+# --- Check mode (read-only) ---------------------------------------------------
 if [[ "$MODE" == "check" ]]; then
     fetch_remote_meta
     LOCAL_VERSION="$(read_state version)"
@@ -579,13 +571,10 @@ if [[ "$MODE" == "check" ]]; then
         exit 0
     fi
 
-    UPDATE_MSG=""
     if [[ -n "$LOCAL_SHA256" ]]; then
-        UPDATE_MSG="Tokamak update available: $REMOTE_VERSION (built $REMOTE_BUILT, ${REMOTE_FIXES} fixes, ~${REMOTE_RAW_MB} MB). Previously: $LOCAL_VERSION ($LOCAL_BUILT)."
-        warn "$UPDATE_MSG"
+        warn "Tokamak update available: $REMOTE_VERSION (built $REMOTE_BUILT, ${REMOTE_FIXES} fixes, ~${REMOTE_RAW_MB} MB). Previously: $LOCAL_VERSION ($LOCAL_BUILT)."
     else
-        UPDATE_MSG="Tokamak build $REMOTE_VERSION is available (~${REMOTE_RAW_MB} MB, built $REMOTE_BUILT, ${REMOTE_FIXES} fixes). Installed copy has no recorded checksum yet."
-        warn "$UPDATE_MSG"
+        warn "Tokamak build $REMOTE_VERSION is available (~${REMOTE_RAW_MB} MB, built $REMOTE_BUILT, ${REMOTE_FIXES} fixes). Installed copy has no recorded checksum yet."
     fi
     log "To update: install.sh --update"
 
@@ -649,7 +638,6 @@ if [[ "$MODE" == "update" ]]; then
     fi
 
     if [[ "$NEED_DL" -eq 1 ]]; then
-        # Prune older cached .raw files so cache stays bounded
         find "$CACHE_DIR" -maxdepth 1 -type f -name 'tokamak_*.raw' ! -name "tokamak_${REMOTE_VERSION}.raw" -delete 2>/dev/null || true
         log "Downloading tokamak_${REMOTE_VERSION}.raw (~${REMOTE_RAW_MB} MB)..."
         curl -fL --progress-bar -o "$PART_RAW" "$REMOTE_RAW_URL" || { rm -f "$PART_RAW"; die "Download failed: $REMOTE_RAW_URL"; }
@@ -666,28 +654,23 @@ if [[ "$MODE" == "update" ]]; then
     INPUT_PATH="$CACHED_RAW"
 fi
 
-# Require helper commands
+# --- Locate and mount image ---------------------------------------------------
 for cmd in python3 udisksctl ldd readlink; do
     command -v "$cmd" >/dev/null 2>&1 || die "Required command not found: $cmd"
 done
 
-# Auto-detect local file if not passed
 if [[ -z "$INPUT_PATH" ]]; then
     shopt -s nullglob
     matches=("$HOME"/Downloads/tokamak*.raw "$HOME"/Downloads/tokamak*.iso)
     shopt -u nullglob
-    if [[ ${#matches[@]} -eq 0 ]]; then
-        die "No Tokamak .raw or .iso found in ~/Downloads/. Run with --update to download the latest ~545 MB .raw, or pass a path."
-    elif [[ ${#matches[@]} -gt 1 ]]; then
-        die "Multiple Tokamak files found in ~/Downloads. Please specify which one to use as an argument."
-    fi
+    [[ ${#matches[@]} -eq 0 ]] && die "No Tokamak .raw or .iso found in ~/Downloads/. Run with --update or pass a path."
+    [[ ${#matches[@]} -gt 1 ]] && die "Multiple Tokamak files found in ~/Downloads. Please pass one path explicitly."
     INPUT_PATH="${matches[0]}"
 fi
 
 [[ -f "$INPUT_PATH" ]] || die "File not found: $INPUT_PATH"
 INPUT_PATH="$(readlink -f "$INPUT_PATH")"
 
-# Detect image type: standalone EROFS (.raw) vs GPT ISO (.iso)
 IMG_TYPE="$(python3 - "$INPUT_PATH" <<'PY'
 import sys
 with open(sys.argv[1], "rb") as f:
@@ -730,9 +713,8 @@ if [[ "$IMG_TYPE" == "iso" ]]; then
     PART_INFO="$(python3 - "$INPUT_PATH" <<'PY'
 import struct, sys
 
-path = sys.argv[1]
 sector = 512
-with open(path, "rb") as f:
+with open(sys.argv[1], "rb") as f:
     f.seek(sector)
     hdr = f.read(92)
     if len(hdr) < 92 or hdr[:8] != b"EFI PART":
@@ -745,14 +727,11 @@ with open(path, "rb") as f:
         entry = f.read(entry_size)
         if len(entry) < 128:
             break
-        type_guid = entry[:16]
-        if type_guid == b"\x00" * 16:
+        if entry[:16] == b"\x00" * 16:
             continue
         first_lba, last_lba = struct.unpack_from("<QQ", entry, 32)
         name = entry[56:128].decode("utf-16le").rstrip("\x00")
-        offset = first_lba * sector
-        size = (last_lba - first_lba + 1) * sector
-        print(f"{name}\t{offset}\t{size}")
+        print(f"{name}\t{first_lba * sector}\t{(last_lba - first_lba + 1) * sector}")
 PY
 )" || die "Failed to parse GPT partitions inside ISO."
 
@@ -771,13 +750,11 @@ PY
     log "Mounting ISO partitions read-only..."
     BASE_LOOP="$(loop_attach "$INPUT_PATH" "$BASE_OFFSET" "$BASE_SIZE")"
     BASE_MNT="$(loop_mount "$BASE_LOOP")"
-
     EXT_LOOP="$(loop_attach "$INPUT_PATH" "$EXT_OFFSET" "$EXT_SIZE")"
     EXT_MNT="$(loop_mount "$EXT_LOOP")"
 
     RAW_FILE="$EXT_MNT/usr/share/tokamak/tokamak.raw"
     [[ -f "$RAW_FILE" ]] || die "tokamak.raw not found inside KDELinuxLiveExt ($RAW_FILE)"
-
     RAW_LOOP="$(loop_attach "$RAW_FILE" "" "")"
     RAW_MNT="$(loop_mount "$RAW_LOOP")"
     [[ -z "$META_SOURCE" || "$META_SOURCE" == "local" ]] && META_SOURCE="iso"
@@ -801,12 +778,12 @@ else
     warn "Tokamak visual style (share/union/styles/tokamak) was NOT found in this build."
 fi
 
-# Check Qt version compatibility (check base image if ISO, else bundled /opt/tokamak/lib)
+# --- Qt version and isolated shim checks --------------------------------------
 HOST_LIBDIR="$(detect_host_libdir)"
 if [[ -n "$BASE_MNT" ]]; then
     PKG_QT="$(qt_ver "$BASE_MNT/usr/lib")"
-    [[ -z "$PKG_QT" ]] && PKG_QT="$(qt_ver "$BASE_MNT/usr/lib64")"
     [[ -z "$PKG_QT" ]] && PKG_QT="$(qt_ver "$BASE_MNT/usr/lib/x86_64-linux-gnu")"
+    [[ -z "$PKG_QT" ]] && PKG_QT="$(qt_ver "$BASE_MNT/usr/lib64")"
 else
     PKG_QT="$(qt_ver "$TK_SRC/lib")"
 fi
@@ -826,59 +803,64 @@ if [[ -n "$PKG_QT" && -n "$HOST_QT" && "$PKG_QT" != "$HOST_QT" ]]; then
     fi
 fi
 
-# Generic isolated shim helper: never overwrite a library already bundled in $TK_SRC/lib/.
-# When absent, check missing symbols against host /usr/lib/<soname>. If needed, take the
-# matching copy from the ISO base image or (in .raw mode) preserve an existing shim in /opt/tokamak/lib/.
+# Isolated shim check: never overwrite a copy already bundled inside $TK_SRC/lib/.
+# Picks from the ISO base image when available, or preserves an existing shim in /opt/tokamak/lib/.
 declare -a SHIM_SRCS=()
 declare -a SHIM_NAMES=()
 declare -a SHIM_SONAMES=()
 
 check_shim() {
-    local soname="$1" consumer="$2" sym_filter="$3" glob_pat="$4"
+    local soname="$1" consumer="$2" glob_pat="$3"
     [[ -e "$TK_SRC/lib/$soname" ]] && {
         log "Build already bundles $soname inside /opt/tokamak/lib/; skipping shim."
         return 0
     }
     [[ -e "$consumer" ]] || return 0
 
-    local needed=0 host_lib=""
+    local src="" host_lib="" needed=0 undef_syms="" base_match=() host_match=()
+    if [[ -n "$BASE_MNT" ]]; then
+        shopt -s nullglob
+        base_match=("$BASE_MNT"/usr/lib/${glob_pat} "$BASE_MNT"/usr/lib/x86_64-linux-gnu/${glob_pat} "$BASE_MNT"/usr/lib64/${glob_pat})
+        shopt -u nullglob
+        [[ ${#base_match[@]} -gt 0 ]] && src="${base_match[0]}"
+    fi
+    if [[ -z "$src" && -d /opt/tokamak/lib ]]; then
+        shopt -s nullglob
+        host_match=(/opt/tokamak/lib/${glob_pat})
+        shopt -u nullglob
+        [[ ${#host_match[@]} -gt 0 ]] && src="${host_match[0]}"
+    fi
+
     host_lib="$(find_host_lib "$soname" || true)"
     if [[ -z "$host_lib" ]]; then
         needed=1
-    elif command -v nm >/dev/null 2>&1; then
-        local missing_sym
-        missing_sym="$(comm -23 \
-            <(nm -D -u "$consumer" 2>/dev/null | awk "/${sym_filter}/{print \$NF}" | sort -u) \
-            <(nm -D --defined-only "$host_lib" 2>/dev/null | awk '{print $NF}' | sort -u) \
+    elif command -v nm >/dev/null 2>&1 && [[ -n "$src" && -f "$src" ]]; then
+        # Exact check: undefined consumer symbols that src defines and host_lib lacks
+        undef_syms="$(comm -12 \
+            <(nm -D -u "$consumer" 2>/dev/null | awk '{print $NF}' | sort -u) \
+            <(nm -D --defined-only "$src" 2>/dev/null | awk '{print $NF}' | sort -u) \
+            | comm -23 - <(nm -D --defined-only "$host_lib" 2>/dev/null | awk '{print $NF}' | sort -u) \
             | head -n 1 || true)"
-        [[ -n "$missing_sym" ]] && needed=1
+        [[ -n "$undef_syms" ]] && needed=1
     else
-        LD_LIBRARY_PATH="$TK_SRC/lib" ldd -r "$consumer" 2>&1 | grep -q "undefined symbol:.*${sym_filter}" && needed=1 || true
+        LD_LIBRARY_PATH="$TK_SRC/lib" ldd -r "$consumer" 2>&1 | grep -q 'undefined symbol:' && needed=1 || true
     fi
 
     [[ "$needed" -eq 1 ]] || return 0
 
-    local src=""
-    if [[ -n "$BASE_MNT" ]]; then
-        src="$(ls "$BASE_MNT"/usr/lib/${glob_pat} "$BASE_MNT"/usr/lib64/${glob_pat} "$BASE_MNT"/usr/lib/x86_64-linux-gnu/${glob_pat} 2>/dev/null | head -n 1 || true)"
-    fi
-    if [[ -z "$src" && -d /opt/tokamak/lib ]]; then
-        src="$(ls /opt/tokamak/lib/${glob_pat} 2>/dev/null | head -n 1 || true)"
-        [[ -n "$src" ]] && log "Preserving existing isolated shim $(basename "$src") from /opt/tokamak/lib/."
-    fi
-
     if [[ -n "$src" && -f "$src" ]]; then
+        [[ -z "$BASE_MNT" ]] && log "Preserving existing isolated shim ${src##*/} from /opt/tokamak/lib/."
         SHIM_SRCS+=("$src")
-        SHIM_NAMES+=("$(basename "$src")")
+        SHIM_NAMES+=("${src##*/}")
         SHIM_SONAMES+=("$soname")
-        log "Will install isolated shim $(basename "$src") into /opt/tokamak/lib/ (leaving host libs untouched)."
+        log "Will install isolated shim ${src##*/} into /opt/tokamak/lib/ (leaving host libs untouched)."
     else
-        warn "$(basename "$consumer") needs a newer $soname, but none was found locally or in a base image. Use the full ISO instead."
+        warn "${consumer##*/} needs a newer $soname, but none was found locally or in a base image. Use the full ISO instead."
     fi
 }
 
-check_shim "libKGlobalAccelD.so.0" "$TK_SRC/lib/libkwin.so.6" "KGlobalAccelD" "libKGlobalAccelD.so.*.*"
-check_shim "libKF6ConfigWidgets.so.6" "$TK_SRC/bin/dolphin" "KHamburgerMenu" "libKF6ConfigWidgets.so.6.*.*"
+check_shim "libKGlobalAccelD.so.0" "$TK_SRC/lib/libkwin.so.6" "libKGlobalAccelD.so.*.*"
+check_shim "libKF6ConfigWidgets.so.6" "$TK_SRC/bin/dolphin" "libKF6ConfigWidgets.so.6.*.*"
 
 LD_CHECK="$TK_SRC/lib"
 if [[ "${#SHIM_SRCS[@]}" -gt 0 ]]; then
@@ -896,74 +878,79 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     exit 0
 fi
 
-# Verify links before staging/installing
 log "Verifying core binary links..."
 check_links "$TK_SRC" "$LD_CHECK" || warn "Some link warnings occurred (check output above)."
 
-# POSIX single-quote helper (safe even under dash and with spaces in paths)
-sh_quote() {
-    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+# --- Code generators for install / swap scripts -------------------------------
+emit_state_cmds() {
+    local target_dir="$1"
+    printf 'cat > %s/.tokamak-session-state <<'\''STATEEOF'\''\n' "$(sh_quote "$target_dir")"
+    printf 'version=%s\nbuilt=%s\nfixes_in=%s\nsha256=%s\nsource=%s\n' \
+        "$META_VERSION" "$META_BUILT" "$META_FIXES" "$META_SHA256" "$META_SOURCE"
+    printf 'STATEEOF\nchmod 644 %s/.tokamak-session-state\n' "$(sh_quote "$target_dir")"
 }
 
-# Helper snippet to copy user-space assets for a target home directory (no outer quotes needed)
+emit_stage_new_cmds() {
+    local i
+    printf 'rm -rf /opt/tokamak.new /opt/tokamak.old\n'
+    printf 'cp -a %s /opt/tokamak.new\n' "$(sh_quote "$TK_SRC")"
+    printf 'chown -R root:root /opt/tokamak.new\n'
+    printf 'chmod 755 /opt/tokamak.new/libexec/tokamak-session\n'
+    for i in "${!SHIM_SRCS[@]}"; do
+        printf 'install -Dm755 %s /opt/tokamak.new/lib/%s\n' \
+            "$(sh_quote "${SHIM_SRCS[$i]}")" "$(sh_quote "${SHIM_NAMES[$i]}")"
+        printf 'ln -sfn %s /opt/tokamak.new/lib/%s\n' \
+            "$(sh_quote "${SHIM_NAMES[$i]}")" "$(sh_quote "${SHIM_SONAMES[$i]}")"
+    done
+    emit_state_cmds "/opt/tokamak.new"
+}
+
 emit_user_assets_cmds() {
-    local src_root="$1" target_home="$2"
+    local src_root="$1" target_data="$2" target_home="$3"
     printf 'set -eu\n'
     printf 'SRC_ROOT=%s\n' "$(sh_quote "$src_root")"
+    printf 'TARGET_DATA=%s\n' "$(sh_quote "$target_data")"
     printf 'TARGET_HOME=%s\n' "$(sh_quote "$target_home")"
     cat <<'ASSETBODY'
-mkdir -p "$TARGET_HOME/.local/share/icons" \
-         "$TARGET_HOME/.local/share/color-schemes" \
-         "$TARGET_HOME/.local/share/plasma/desktoptheme" \
-         "$TARGET_HOME/.local/share/plasma/look-and-feel" \
-         "$TARGET_HOME/.local/share/union/styles"
-if [ -d "$SRC_ROOT/share/icons/tokamak" ]; then
-    rm -rf "$TARGET_HOME/.local/share/icons/tokamak"
-    cp -a "$SRC_ROOT/share/icons/tokamak" "$TARGET_HOME/.local/share/icons/tokamak"
-    chmod -R u+w "$TARGET_HOME/.local/share/icons/tokamak"
-    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f "$TARGET_HOME/.local/share/icons/tokamak" >/dev/null 2>&1 || true
+mkdir -p "$TARGET_DATA/icons" \
+         "$TARGET_DATA/color-schemes" \
+         "$TARGET_DATA/plasma/desktoptheme" \
+         "$TARGET_DATA/plasma/look-and-feel" \
+         "$TARGET_DATA/union/styles"
+
+copy_dir() {
+    src="$1"
+    dst="$2"
+    [ -d "$src" ] || return 0
+    rm -rf "$dst"
+    cp -a "$src" "$dst"
+    chmod -R u+w "$dst"
+}
+
+copy_dir "$SRC_ROOT/share/icons/tokamak" "$TARGET_DATA/icons/tokamak"
+if [ -d "$TARGET_DATA/icons/tokamak" ]; then
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f "$TARGET_DATA/icons/tokamak" >/dev/null 2>&1 || true
 fi
+copy_dir "$SRC_ROOT/share/plasma/desktoptheme/union" "$TARGET_DATA/plasma/desktoptheme/union"
+
 for f in "$SRC_ROOT"/share/color-schemes/Tokamak*.colors; do
     [ -f "$f" ] || continue
-    cp -a "$f" "$TARGET_HOME/.local/share/color-schemes/"
-    chmod u+w "$TARGET_HOME/.local/share/color-schemes/$(basename "$f")"
+    cp -a "$f" "$TARGET_DATA/color-schemes/"
+    chmod u+w "$TARGET_DATA/color-schemes/$(basename "$f")"
 done
-if [ -d "$SRC_ROOT/share/plasma/desktoptheme/union" ]; then
-    rm -rf "$TARGET_HOME/.local/share/plasma/desktoptheme/union"
-    cp -a "$SRC_ROOT/share/plasma/desktoptheme/union" "$TARGET_HOME/.local/share/plasma/desktoptheme/union"
-    chmod -R u+w "$TARGET_HOME/.local/share/plasma/desktoptheme/union"
-fi
 for d in "$SRC_ROOT"/share/plasma/look-and-feel/org.kde.tokamak*.desktop; do
-    [ -d "$d" ] || continue
-    rm -rf "$TARGET_HOME/.local/share/plasma/look-and-feel/$(basename "$d")"
-    cp -a "$d" "$TARGET_HOME/.local/share/plasma/look-and-feel/"
-    chmod -R u+w "$TARGET_HOME/.local/share/plasma/look-and-feel/$(basename "$d")"
+    copy_dir "$d" "$TARGET_DATA/plasma/look-and-feel/$(basename "$d")"
 done
 for d in "$SRC_ROOT"/share/union/styles/tokamak*; do
-    [ -d "$d" ] || continue
-    rm -rf "$TARGET_HOME/.local/share/union/styles/$(basename "$d")"
-    cp -a "$d" "$TARGET_HOME/.local/share/union/styles/"
-    chmod -R u+w "$TARGET_HOME/.local/share/union/styles/$(basename "$d")"
+    copy_dir "$d" "$TARGET_DATA/union/styles/$(basename "$d")"
 done
-HOME="$TARGET_HOME" command -v kbuildsycoca6 >/dev/null 2>&1 && HOME="$TARGET_HOME" kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+HOME="$TARGET_HOME"
+export HOME
+command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
 ASSETBODY
 }
 
-write_state_cmds() {
-    local target_dir="$1"
-    cat <<EOF
-cat > "$target_dir/.tokamak-session-state" <<'STATEEOF'
-version=${META_VERSION}
-built=${META_BUILT}
-fixes_in=${META_FIXES}
-sha256=${META_SHA256}
-source=${META_SOURCE}
-STATEEOF
-chmod 644 "$target_dir/.tokamak-session-state"
-EOF
-}
-
-# --- Live Tokamak session: stage & atomic swap after logout -------------------
+# --- Live Tokamak session: stage & atomic swap on logout ----------------------
 if [[ "${TOKAMAK:-0}" == "1" ]]; then
     warn "You are currently logged into the Tokamak session."
     if [[ -z "$STAGE_MODE" ]]; then
@@ -996,56 +983,37 @@ if [[ "${TOKAMAK:-0}" == "1" ]]; then
     [[ -n "$SESSION_ID" ]] || die "Could not determine your current loginctl session ID."
 
     TARGET_USER="$(id -un)"
-    TARGET_HOME="$HOME"
     STAGE_SCRIPT="$(mktemp /tmp/tokamak-stage.XXXXXX.sh)"
     {
-        cat <<EOF
-#!/bin/sh
-set -eu
-systemctl stop tokamak-session-swap.service >/dev/null 2>&1 || true
-systemctl reset-failed tokamak-session-swap.service >/dev/null 2>&1 || true
-rm -rf /opt/tokamak.new /opt/tokamak.old /run/tokamak-update-assets.sh /run/tokamak-desktop.staged
-cp -a "$TK_SRC" /opt/tokamak.new
-chown -R root:root /opt/tokamak.new
-chmod 755 /opt/tokamak.new/libexec/tokamak-session
-EOF
-        for i in "${!SHIM_SRCS[@]}"; do
-            printf 'install -Dm755 "%s" "/opt/tokamak.new/lib/%s"\n' "${SHIM_SRCS[$i]}" "${SHIM_NAMES[$i]}"
-            printf 'ln -sfn "%s" "/opt/tokamak.new/lib/%s"\n' "${SHIM_NAMES[$i]}" "${SHIM_SONAMES[$i]}"
-        done
-        write_state_cmds "/opt/tokamak.new"
-        cat <<EOF
-install -Dm644 "$DESKTOP_SRC" /run/tokamak-desktop.staged
-EOF
+        printf '#!/bin/sh\nset -eu\n'
+        printf 'systemctl stop tokamak-session-swap.service >/dev/null 2>&1 || true\n'
+        printf 'systemctl reset-failed tokamak-session-swap.service >/dev/null 2>&1 || true\n'
+        printf 'rm -f /run/tokamak-update-assets.sh /run/tokamak-desktop.staged\n'
+        emit_stage_new_cmds
+        printf 'install -Dm644 %s /run/tokamak-desktop.staged\n' "$(sh_quote "$DESKTOP_SRC")"
+
         if [[ "$COPY_USER_ASSETS" -eq 1 ]]; then
-            cat <<'ASSETHEAD'
-cat > /run/tokamak-update-assets.sh <<'ASSETEOF'
-ASSETHEAD
-            emit_user_assets_cmds "/opt/tokamak" "$TARGET_HOME"
-            cat <<'ASSETEOF_END'
-ASSETEOF
-chmod 755 /run/tokamak-update-assets.sh
-ASSETEOF_END
+            printf 'cat > /run/tokamak-update-assets.sh <<'\''ASSETEOF'\''\n'
+            emit_user_assets_cmds "/opt/tokamak" "$USER_DATA_DIR" "$HOME"
+            printf 'ASSETEOF\nchmod 755 /run/tokamak-update-assets.sh\n'
         fi
-        cat <<EOF
-cat > /run/tokamak-apply-swap.sh <<'SWAPEOF'
-#!/bin/sh
-set -eu
+
+        printf 'cat > /run/tokamak-apply-swap.sh <<'\''SWAPEOF'\''\n'
+        printf '#!/bin/sh\nset -eu\n'
+        printf 'SID=%s\n' "$(sh_quote "$SESSION_ID")"
+        printf 'TARGET_USER=%s\n' "$(sh_quote "$TARGET_USER")"
+        cat <<'SWAPBODY'
 LOG=/var/log/tokamak-session-swap.log
 exec >>"$LOG" 2>&1
-echo "=== \$(date -Iseconds) tokamak-session-swap started ==="
-SID=${SESSION_ID}
-TARGET_USER=${TARGET_USER}
-echo "Waiting for session \$SID to exit..."
-while loginctl show-session "\$SID" >/dev/null 2>&1; do
+echo "=== $(date -Iseconds) tokamak-session-swap started ==="
+echo "Waiting for session $SID to exit..."
+while loginctl show-session "$SID" >/dev/null 2>&1; do
     sleep 0.5
 done
 sleep 0.5
 if [ -d /opt/tokamak.new ]; then
     rm -rf /opt/tokamak.old
-    if [ -d /opt/tokamak ]; then
-        mv /opt/tokamak /opt/tokamak.old
-    fi
+    [ -d /opt/tokamak ] && mv /opt/tokamak /opt/tokamak.old
     if mv /opt/tokamak.new /opt/tokamak; then
         echo "Swapped /opt/tokamak.new -> /opt/tokamak"
         rm -rf /opt/tokamak.old
@@ -1060,29 +1028,32 @@ if [ -f /run/tokamak-desktop.staged ]; then
     rm -f /run/tokamak-desktop.staged
     echo "Updated /usr/share/wayland-sessions/tokamak.desktop"
 fi
-if [ -f /run/tokamak-update-assets.sh ] && command -v runuser >/dev/null 2>&1; then
-    if runuser -u "\$TARGET_USER" -- /bin/sh /run/tokamak-update-assets.sh; then
-        echo "Refreshed user assets for \$TARGET_USER"
+if [ -f /run/tokamak-update-assets.sh ]; then
+    if command -v runuser >/dev/null 2>&1; then
+        if runuser -u "$TARGET_USER" -- /bin/sh /run/tokamak-update-assets.sh; then
+            echo "Refreshed user assets for $TARGET_USER"
+        else
+            echo "WARN: user asset refresh returned non-zero"
+        fi
     else
-        echo "WARN: user asset refresh returned non-zero"
+        echo "WARN: runuser not found; skipped user asset refresh"
     fi
     rm -f /run/tokamak-update-assets.sh
 fi
-echo "=== \$(date -Iseconds) tokamak-session-swap finished ==="
+echo "=== $(date -Iseconds) tokamak-session-swap finished ==="
 rm -f /run/tokamak-apply-swap.sh
-SWAPEOF
-chmod 700 /run/tokamak-apply-swap.sh
-systemd-run --unit=tokamak-session-swap --collect /bin/sh /run/tokamak-apply-swap.sh
-EOF
+SWAPBODY
+        printf 'SWAPEOF\nchmod 700 /run/tokamak-apply-swap.sh\n'
+        printf 'systemd-run --unit=tokamak-session-swap --collect /bin/sh /run/tokamak-apply-swap.sh\n'
     } > "$STAGE_SCRIPT"
     chmod 755 "$STAGE_SCRIPT"
 
-    log "Staging new build in /opt/tokamak.new and arming automatic swap on logout (requires root once)..."
+    log "Staging new build in /opt/tokamak.new and arming swap on logout (requires root once)..."
     run_privileged "$STAGE_SCRIPT"
     ok "Staged in /opt/tokamak.new — your running session is untouched."
 
     if [[ "$STAGE_MODE" == "logout" ]]; then
-        log "Logging out now. The swap finishes in ~1 second once the session closes — log right back into Tokamak."
+        log "Logging out now. Swap finishes in ~1 second once the session closes — log right back into Tokamak."
         sleep 1
         if command -v qdbus6 >/dev/null 2>&1 && qdbus6 org.kde.Shutdown /Shutdown org.kde.Shutdown.logout >/dev/null 2>&1; then
             exit 0
@@ -1091,54 +1062,40 @@ EOF
         exit 0
     fi
 
-    ok "Armed! When you log out, /opt/tokamak will swap atomically (~1 second). Then log right back into Tokamak."
+    ok "Armed! When you log out, /opt/tokamak will swap atomically (~1 second)."
     exit 0
 fi
 
 # --- Standard install (outside Tokamak session) -------------------------------
 STAGE_SCRIPT="$(mktemp /tmp/tokamak-session-install.XXXXXX.sh)"
 {
-    cat <<EOF
-#!/bin/sh
-set -eu
-rm -rf /opt/tokamak.new /opt/tokamak.old
-cp -a "$TK_SRC" /opt/tokamak.new
-chown -R root:root /opt/tokamak.new
-chmod 755 /opt/tokamak.new/libexec/tokamak-session
-EOF
-    for i in "${!SHIM_SRCS[@]}"; do
-        printf 'install -Dm755 "%s" "/opt/tokamak.new/lib/%s"\n' "${SHIM_SRCS[$i]}" "${SHIM_NAMES[$i]}"
-        printf 'ln -sfn "%s" "/opt/tokamak.new/lib/%s"\n' "${SHIM_NAMES[$i]}" "${SHIM_SONAMES[$i]}"
-    done
-    write_state_cmds "/opt/tokamak.new"
-    cat <<EOF
-if [ -d /opt/tokamak ]; then
-    mv /opt/tokamak /opt/tokamak.old
-fi
+    printf '#!/bin/sh\nset -eu\n'
+    emit_stage_new_cmds
+    cat <<'SWAPINLINE'
+[ -d /opt/tokamak ] && mv /opt/tokamak /opt/tokamak.old
 if mv /opt/tokamak.new /opt/tokamak; then
     rm -rf /opt/tokamak.old
 else
     [ -d /opt/tokamak.old ] && mv /opt/tokamak.old /opt/tokamak
     exit 1
 fi
-install -Dm644 "$DESKTOP_SRC" /usr/share/wayland-sessions/tokamak.desktop
-EOF
+SWAPINLINE
+    printf 'install -Dm644 %s /usr/share/wayland-sessions/tokamak.desktop\n' "$(sh_quote "$DESKTOP_SRC")"
 } > "$STAGE_SCRIPT"
 chmod 755 "$STAGE_SCRIPT"
 
 log "Installing /opt/tokamak and /usr/share/wayland-sessions/tokamak.desktop (requires root)..."
 run_privileged "$STAGE_SCRIPT"
 
-# Copy user-space assets into ~/.local/share/ (optional, also works in stock Plasma)
 if [[ "$COPY_USER_ASSETS" -eq 1 ]]; then
-    log "Copying user-space theme assets to ~/.local/share/..."
+    log "Copying user-space theme assets to $USER_DATA_DIR/..."
     ASSET_SCRIPT="$(mktemp /tmp/tokamak-assets.XXXXXX.sh)"
-    emit_user_assets_cmds "$TK_SRC" "$HOME" > "$ASSET_SCRIPT"
-    bash "$ASSET_SCRIPT"
+    emit_user_assets_cmds "$TK_SRC" "$USER_DATA_DIR" "$HOME" > "$ASSET_SCRIPT"
+    sh "$ASSET_SCRIPT"
     rm -f "$ASSET_SCRIPT"
+    ASSET_SCRIPT=""
 fi
 
-# Final verification
 log "Verifying installed /opt/tokamak binaries..."
 if check_links /opt/tokamak /opt/tokamak/lib; then
     ok "All core Tokamak binaries and plugins resolved cleanly."
@@ -1146,28 +1103,25 @@ else
     warn "Some binaries reported link warnings (see above)."
 fi
 
-# Optional opt-in prompt for notify-only update checks (default OFF)
+# Opt-in prompt for notify-only update checks (default OFF)
 if [[ -t 0 ]] && command -v systemctl >/dev/null 2>&1 \
    && ! systemctl --user is-enabled "${TIMER_NAME}.timer" >/dev/null 2>&1; then
     printf '\n'
     read -r -p "Enable notify-only background update checks (login + every 6h, default No)? [y/N] " timer_ans
-    if [[ "$timer_ans" =~ ^[Yy]$ ]]; then
-        enable_auto_check
-    fi
+    [[ "$timer_ans" =~ ^[Yy]$ ]] && enable_auto_check
 fi
 
 cat <<'EOF'
 
 Done! Next steps:
   1. Log out (no reboot required).
-  2. On the login screen, select "Tokamak" instead of "Plasma (Wayland)".
-  3. Once inside, open System Settings -> Colors & Themes and apply "Tokamak" or "Tokamak Dark".
+  2. Pick "Tokamak" on the login screen instead of "Plasma (Wayland)".
+  3. Open System Settings -> Colors & Themes and apply "Tokamak" or "Tokamak Dark".
 
-To check for updates later:   install.sh --check
-To verify your install:       install.sh --verify
-To print a debug report:      install.sh --report
-To update (~545 MB .raw):     install.sh --update
-To toggle update notices:     install.sh --enable-auto-check / --disable-auto-check
-To return to normal Plasma:   log out and pick "Plasma (Wayland)".
-To remove everything later:   run uninstall.sh from this repository.
+Check updates:   install.sh --check
+Verify install:  install.sh --verify
+Debug report:    install.sh --report
+Update (~545MB): install.sh --update
+Update timer:    install.sh --enable-auto-check / --disable-auto-check
+Uninstall:       uninstall.sh
 EOF
