@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# uninstall.sh: cleanly remove /opt/tokamak, the Tokamak login session, and optional ~/.local/share assets.
+# uninstall.sh: cleanly remove /opt/tokamak, the Tokamak login session, update timer,
+# and optional ~/.local/share assets.
 set -euo pipefail
 
 KEEP_USER_ASSETS=0
@@ -26,8 +27,18 @@ if [[ "${TOKAMAK:-0}" == "1" ]]; then
     exit 1
 fi
 
+log "Disabling update-check timer (if installed)..."
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable --now tokamak-update-check.timer >/dev/null 2>&1 || true
+fi
+rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/tokamak-update-check.service" \
+      "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/tokamak-update-check.timer"
+rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/tokamak-session" \
+       "${XDG_CACHE_HOME:-$HOME/.cache}/tokamak-session"
+command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1 || true
+
 log "Removing /opt/tokamak and /usr/share/wayland-sessions/tokamak.desktop (requires root)..."
-CMD="rm -rf /opt/tokamak /usr/share/wayland-sessions/tokamak.desktop"
+CMD="systemctl stop tokamak-session-swap.service >/dev/null 2>&1 || true; rm -rf /opt/tokamak /opt/tokamak.new /opt/tokamak.old /run/tokamak-apply-swap.sh /run/tokamak-update-assets.sh /run/tokamak-desktop.staged /usr/share/wayland-sessions/tokamak.desktop"
 if [[ -t 0 || -t 1 ]] && command -v sudo >/dev/null 2>&1; then
     if ! sudo sh -c "$CMD"; then
         command -v pkexec >/dev/null 2>&1 && pkexec sh -c "$CMD" || die "Privilege elevation failed."
