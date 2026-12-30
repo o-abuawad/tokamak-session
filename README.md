@@ -28,6 +28,7 @@ git clone https://github.com/o-abuawad/tokamak-session.git
 cd tokamak-session
 ./install.sh --check               # check nicco.love for a new build or rebuild (read-only)
 ./install.sh --verify              # verify /opt/tokamak, session entry, Qt ABI, links & overrides
+./install.sh --report              # print privacy-redacted Markdown debug report for issues
 ./install.sh --dry-run path.raw    # inspect .raw/.iso, check Qt version & links (no changes)
 ./install.sh --update              # download ~545 MB .raw, verify SHA-256, and install/stage
 ```
@@ -108,6 +109,7 @@ curl -fsSL https://raw.githubusercontent.com/o-abuawad/tokamak-session/main/unin
 |---|---|
 | `--check` | Read-only check for a newer build or same-version rebuild |
 | `--verify` | Verify installed `/opt/tokamak`, `tokamak.desktop`, Qt ABI, binary links, user assets, shadowing overrides, and live session processes |
+| `--report` | Print a privacy-redacted Markdown debug report (OS, Qt, EROFS, tools, links, safe config keys, recent logs) |
 | `--update` | Download latest `tokamak_<version>.raw` (~545 MB), verify SHA-256, and install/stage |
 | `--enable-auto-check` | Enable notify-only systemd user timer (default OFF; login + every 6 hours) |
 | `--disable-auto-check` | Disable and remove the systemd user timer |
@@ -127,6 +129,18 @@ curl -fsSL https://raw.githubusercontent.com/o-abuawad/tokamak-session/main/unin
 - **Rare `.raw`-only shim edge case:** If a future build omits a Frameworks library newer than your host copy *and* you don't already have that shim in `/opt/tokamak/lib/`, pass the full `.iso` once so the installer can grab that library from the base image.
 - **No automatic passwordless relogin:** Staged logout updates stop cleanly at the login screen after swapping (~1 second) rather than modifying display-manager autologin configs or storing passwords.
 - **Shared `~/.config/`:** Switching Global Theme inside Tokamak updates your normal `~/.config/`. Switch back to Breeze (or your usual theme) in System Settings whenever you like.
+
+## Reporting a bug
+
+If something fails or looks wrong on your distro, run:
+
+```bash
+./install.sh --report > tokamak-report.md
+```
+
+(Or without cloning: `curl -fsSL https://raw.githubusercontent.com/o-abuawad/tokamak-session/main/install.sh | bash -s -- --report`.)
+
+Paste the generated Markdown into a GitHub issue. It automatically redacts your home path and username, skips personal files/passwords, and includes OS/kernel/EROFS info, Qt versions, bundled library shims, `ldd -r` link checks, shadowing-override checks, relevant config keys, and recent swap/timer logs (`/var/log/tokamak-session-swap.log` and `tokamak-update-check.service`).
 
 ## Credits
 

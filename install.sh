@@ -15,7 +15,7 @@ STATE_FILE="/opt/tokamak/.tokamak-session-state"
 TIMER_NAME="tokamak-update-check"
 
 INPUT_PATH=""
-MODE="install"        # install | check | update | verify | enable-timer | disable-timer
+MODE="install"        # install | check | update | verify | report | enable-timer | disable-timer
 DRY_RUN=0
 FORCE=0
 COPY_USER_ASSETS=1
@@ -53,6 +53,8 @@ Commands:
   --check                Check nicco.love/tokamak for a new build or rebuild (read-only)
   --verify               Verify installed /opt/tokamak, session entry, Qt ABI, links,
                          user assets, shadowing overrides, and live session status
+  --report               Print a privacy-redacted Markdown debug report for bug reports
+                         (redirect with: --report > tokamak-report.md)
   --update               Download the latest tokamak_<version>.raw (~545 MB), verify
                          SHA-256, and install it (stages for logout swap if inside Tokamak)
   --enable-auto-check    Enable a systemd user timer that checks for updates and sends
@@ -74,6 +76,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --check)               MODE="check" ;;
         --verify)              MODE="verify" ;;
+        --report)              MODE="report" ;;
         --update)              MODE="update" ;;
         --enable-auto-check)   MODE="enable-timer" ;;
         --disable-auto-check)  MODE="disable-timer" ;;
@@ -187,7 +190,7 @@ PY
 # and Debian/Ubuntu (/usr/lib/x86_64-linux-gnu).
 detect_host_libdir() {
     local d
-    for d in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib; do
+    for d in /usr/lib /usr/lib/x86_64-linux-gnu /usr/lib64; do
         if ls "$d"/libQt6Core.so.6.*.* >/dev/null 2>&1; then
             printf '%s' "$d"
             return 0
@@ -414,6 +417,146 @@ if [[ "$MODE" == "verify" ]]; then
         warn "Verification found one or more issues above."
         exit 1
     fi
+fi
+
+# --- Debug report mode (read-only, privacy-redacted Markdown) -----------------
+if [[ "$MODE" == "report" ]]; then
+    redact() {
+        local u
+        u="$(id -un 2>/dev/null || echo "")"
+        python3 -c '
+import sys
+home, user = sys.argv[1], sys.argv[2]
+data = sys.stdin.read()
+if home:
+    data = data.replace(home, "~")
+if user:
+    data = data.replace(f"/home/{user}", "~").replace(f"user/{user}", "user/<user>")
+    data = data.replace(f"User={user}", "User=<user>")
+sys.stdout.write(data)
+' "$HOME" "$u"
+    }
+
+    HOST_LIBDIR="$(detect_host_libdir)"
+    {
+        echo "## tokamak-session debug report"
+        echo ""
+        echo "### System"
+        echo '```text'
+        if [[ -r /etc/os-release ]]; then
+            grep -E '^(PRETTY_NAME|ID|VERSION_ID)=' /etc/os-release || true
+        fi
+        echo "kernel=$(uname -r)"
+        echo "arch=$(uname -m)"
+        if grep -qw erofs /proc/filesystems 2>/dev/null; then
+            echo "erofs=loaded"
+        elif command -v modinfo >/dev/null 2>&1 && modinfo erofs >/dev/null 2>&1; then
+            echo "erofs=module-available"
+        else
+            echo "erofs=missing"
+        fi
+        echo "session_type=${XDG_SESSION_TYPE:-unknown}"
+        echo "desktop_session=${DESKTOP_SESSION:-unknown}"
+        echo "TOKAMAK=${TOKAMAK:-0}"
+        echo "host_libdir=$HOST_LIBDIR"
+        echo "host_qt=$(qt_ver "$HOST_LIBDIR" || echo unknown)"
+        echo '```'
+        echo ""
+
+        echo "### Tokamak Install"
+        echo '```text'
+        if [[ -d /opt/tokamak ]]; then
+            echo "opt_tokamak=present"
+            if [[ -f "$STATE_FILE" ]]; then
+                echo "--- .tokamak-session-state ---"
+                cat "$STATE_FILE"
+            else
+                echo "state_file=missing"
+            fi
+            echo "tokamak_qt=$(qt_ver /opt/tokamak/lib || echo unknown)"
+            echo "tokamak_style=$(test -d /opt/tokamak/share/union/styles/tokamak && echo present || echo missing)"
+            echo "bundled_kglobalacceld=$(ls /opt/tokamak/lib/libKGlobalAccelD.so.*.* 2>/dev/null | xargs -r basename -a | paste -sd, - || echo none)"
+            echo "bundled_kconfigwidgets=$(ls /opt/tokamak/lib/libKF6ConfigWidgets.so.6.*.* 2>/dev/null | xargs -r basename -a | paste -sd, - || echo none)"
+        else
+            echo "opt_tokamak=missing"
+        fi
+        echo "pending_new=$(test -d /opt/tokamak.new && echo yes || echo no)"
+        echo "pending_old=$(test -d /opt/tokamak.old && echo yes || echo no)"
+        if [[ -f /usr/share/wayland-sessions/tokamak.desktop ]]; then
+            echo "desktop_entry=present ($(grep '^Exec=' /usr/share/wayland-sessions/tokamak.desktop | head -n1))"
+        else
+            echo "desktop_entry=missing"
+        fi
+        echo "shadow_shell_override=$(test -d "$HOME/.local/share/plasma/shells/org.kde.plasma.desktop" && echo YES_WARNING || echo no)"
+        if [[ "${TOKAMAK:-0}" == "1" ]]; then
+            for proc in kwin_wayland plasmashell; do
+                pid="$(pidof "$proc" 2>/dev/null | awk '{print $1}' || true)"
+                [[ -n "$pid" ]] && echo "running_${proc}=$(readlink "/proc/$pid/exe" 2>/dev/null || echo unknown)"
+            done
+        fi
+        echo '```'
+        echo ""
+
+        echo "### Tools"
+        echo '```text'
+        for t in bash python3 curl sha256sum udisksctl ldd nm systemd-run loginctl runuser notify-send sudo pkexec kreadconfig6; do
+            if command -v "$t" >/dev/null 2>&1; then
+                echo "$t=ok"
+            else
+                echo "$t=MISSING"
+            fi
+        done
+        echo '```'
+        echo ""
+
+        echo "### Relevant Config (safe keys only)"
+        echo '```text'
+        if command -v kreadconfig6 >/dev/null 2>&1; then
+            echo "widgetStyle=$(kreadconfig6 --file kdeglobals --group KDE --key widgetStyle)"
+            echo "unionStyle=$(kreadconfig6 --file kdeglobals --group KDE --key unionStyle)"
+            echo "ColorScheme=$(kreadconfig6 --file kdeglobals --group General --key ColorScheme)"
+            echo "accentColorFromWallpaper=$(kreadconfig6 --file kdeglobals --group General --key accentColorFromWallpaper)"
+            echo "Icons.Theme=$(kreadconfig6 --file kdeglobals --group Icons --key Theme)"
+            echo "plasmarc.Theme=$(kreadconfig6 --file plasmarc --group Theme --key name)"
+            echo "kdecoration2.library=$(kreadconfig6 --file kwinrc --group org.kde.kdecoration2 --key library)"
+            echo "Plugins.morphEnabled=$(kreadconfig6 --file kwinrc --group Plugins --key morphEnabled)"
+            echo "ScreenEdges.RemainActiveOnFullscreen=$(kreadconfig6 --file kwinrc --group ScreenEdges --key RemainActiveOnFullscreen)"
+            echo "TabBox.LayoutName=$(kreadconfig6 --file kwinrc --group TabBox --key LayoutName)"
+        else
+            echo "kreadconfig6=missing"
+        fi
+        if command -v systemctl >/dev/null 2>&1; then
+            echo "update_timer=$(systemctl --user is-enabled "${TIMER_NAME}.timer" 2>/dev/null || echo disabled)"
+        fi
+        echo '```'
+        echo ""
+
+        echo "### Link Check"
+        echo '```text'
+        if [[ -d /opt/tokamak ]] && command -v ldd >/dev/null 2>&1; then
+            # Strip ANSI color codes for clean Markdown paste
+            check_links /opt/tokamak /opt/tokamak/lib 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' || true
+        else
+            echo "skipped (missing /opt/tokamak or ldd)"
+        fi
+        echo '```'
+        echo ""
+
+        echo "### Recent Logs"
+        echo '```text'
+        if [[ -r /var/log/tokamak-session-swap.log ]]; then
+            echo "--- /var/log/tokamak-session-swap.log (tail 30) ---"
+            tail -n 30 /var/log/tokamak-session-swap.log
+        else
+            echo "--- /var/log/tokamak-session-swap.log: not present ---"
+        fi
+        if command -v journalctl >/dev/null 2>&1; then
+            echo "--- tokamak-update-check.service (tail 15) ---"
+            journalctl --user -u "${TIMER_NAME}.service" -n 15 --no-pager 2>/dev/null || echo "(unavailable)"
+        fi
+        echo '```'
+    } | redact
+    exit 0
 fi
 
 # --- Check mode (read-only, safe inside Tokamak) ------------------------------
@@ -888,8 +1031,12 @@ ASSETEOF_END
 cat > /run/tokamak-apply-swap.sh <<'SWAPEOF'
 #!/bin/sh
 set -eu
+LOG=/var/log/tokamak-session-swap.log
+exec >>"$LOG" 2>&1
+echo "=== \$(date -Iseconds) tokamak-session-swap started ==="
 SID=${SESSION_ID}
 TARGET_USER=${TARGET_USER}
+echo "Waiting for session \$SID to exit..."
 while loginctl show-session "\$SID" >/dev/null 2>&1; do
     sleep 0.5
 done
@@ -900,8 +1047,10 @@ if [ -d /opt/tokamak.new ]; then
         mv /opt/tokamak /opt/tokamak.old
     fi
     if mv /opt/tokamak.new /opt/tokamak; then
+        echo "Swapped /opt/tokamak.new -> /opt/tokamak"
         rm -rf /opt/tokamak.old
     else
+        echo "ERROR: swap failed, rolling back"
         [ -d /opt/tokamak.old ] && mv /opt/tokamak.old /opt/tokamak
         exit 1
     fi
@@ -909,11 +1058,17 @@ fi
 if [ -f /run/tokamak-desktop.staged ]; then
     install -Dm644 /run/tokamak-desktop.staged /usr/share/wayland-sessions/tokamak.desktop
     rm -f /run/tokamak-desktop.staged
+    echo "Updated /usr/share/wayland-sessions/tokamak.desktop"
 fi
 if [ -f /run/tokamak-update-assets.sh ] && command -v runuser >/dev/null 2>&1; then
-    runuser -u "\$TARGET_USER" -- /bin/sh /run/tokamak-update-assets.sh || true
+    if runuser -u "\$TARGET_USER" -- /bin/sh /run/tokamak-update-assets.sh; then
+        echo "Refreshed user assets for \$TARGET_USER"
+    else
+        echo "WARN: user asset refresh returned non-zero"
+    fi
     rm -f /run/tokamak-update-assets.sh
 fi
+echo "=== \$(date -Iseconds) tokamak-session-swap finished ==="
 rm -f /run/tokamak-apply-swap.sh
 SWAPEOF
 chmod 700 /run/tokamak-apply-swap.sh
@@ -1010,6 +1165,7 @@ Done! Next steps:
 
 To check for updates later:   install.sh --check
 To verify your install:       install.sh --verify
+To print a debug report:      install.sh --report
 To update (~545 MB .raw):     install.sh --update
 To toggle update notices:     install.sh --enable-auto-check / --disable-auto-check
 To return to normal Plasma:   log out and pick "Plasma (Wayland)".

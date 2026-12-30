@@ -38,7 +38,7 @@ rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/tokamak-session" \
 command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1 || true
 
 log "Removing /opt/tokamak and /usr/share/wayland-sessions/tokamak.desktop (requires root)..."
-CMD="systemctl stop tokamak-session-swap.service >/dev/null 2>&1 || true; rm -rf /opt/tokamak /opt/tokamak.new /opt/tokamak.old /run/tokamak-apply-swap.sh /run/tokamak-update-assets.sh /run/tokamak-desktop.staged /usr/share/wayland-sessions/tokamak.desktop"
+CMD="systemctl stop tokamak-session-swap.service >/dev/null 2>&1 || true; rm -rf /opt/tokamak /opt/tokamak.new /opt/tokamak.old /run/tokamak-apply-swap.sh /run/tokamak-update-assets.sh /run/tokamak-desktop.staged /var/log/tokamak-session-swap.log /usr/share/wayland-sessions/tokamak.desktop"
 if [[ -t 0 || -t 1 ]] && command -v sudo >/dev/null 2>&1; then
     if ! sudo sh -c "$CMD"; then
         command -v pkexec >/dev/null 2>&1 && pkexec sh -c "$CMD" || die "Privilege elevation failed."
