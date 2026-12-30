@@ -158,7 +158,7 @@ PY
     REMOTE_SHA256="$(printf '%s\n' "$sha_line" | awk '{print $1}' | head -n 1)"
     [[ "$REMOTE_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid SHA-256 from $REMOTE_SHA_URL: $sha_line"
 
-    REMOTE_RAW_BYTES="$(curl -fsSLI --max-time 20 "$REMOTE_RAW_URL" 2>/dev/null \
+    REMOTE_RAW_BYTES="$(LC_ALL=C curl -fsSLI --max-time 20 "$REMOTE_RAW_URL" 2>/dev/null \
         | awk -F': ' 'tolower($1)=="content-length"{gsub(/\r/,"",$2); val=$2} END{print val}' || true)"
     if [[ "$REMOTE_RAW_BYTES" =~ ^[0-9]+$ ]]; then
         REMOTE_RAW_MB="$(( (REMOTE_RAW_BYTES + 524288) / 1048576 ))"
@@ -167,11 +167,11 @@ PY
     fi
 }
 
-# Detect host libdir across Arch (/usr/lib), Debian/Ubuntu (/usr/lib/x86_64-linux-gnu), and Fedora (/usr/lib64)
+# Detect host libdir across Arch (/usr/lib), Debian/Ubuntu (/usr/lib/<arch>-linux-gnu), and Fedora (/usr/lib64)
 detect_host_libdir() {
-    local d match
+    local d multi="/usr/lib/$(uname -m)-linux-gnu" match
     shopt -s nullglob
-    for d in /usr/lib /usr/lib/x86_64-linux-gnu /usr/lib64; do
+    for d in /usr/lib "$multi" /usr/lib/x86_64-linux-gnu /usr/lib64; do
         match=("$d"/libQt6Core.so.6.*.*)
         if [[ ${#match[@]} -gt 0 ]]; then
             shopt -u nullglob
@@ -184,12 +184,45 @@ detect_host_libdir() {
 }
 
 find_host_lib() {
-    local soname="$1" d
-    for d in "$(detect_host_libdir)" /usr/lib /usr/lib/x86_64-linux-gnu /usr/lib64; do
+    local soname="$1" d multi="/usr/lib/$(uname -m)-linux-gnu"
+    for d in "$(detect_host_libdir)" /usr/lib "$multi" /usr/lib/x86_64-linux-gnu /usr/lib64; do
         if [[ -e "$d/$soname" ]]; then
             printf '%s' "$d/$soname"
             return 0
         fi
+    done
+    return 1
+}
+
+# Find Plasma's D-Bus wrapper across Arch (/usr/lib), Fedora/openSUSE (/usr/libexec), and Debian/Ubuntu
+find_plasma_dbus_helper() {
+    local p multi="/usr/lib/$(uname -m)-linux-gnu/libexec/plasma-dbus-run-session-if-needed"
+    for p in \
+        /usr/lib/plasma-dbus-run-session-if-needed \
+        /usr/libexec/plasma-dbus-run-session-if-needed \
+        /usr/lib64/plasma-dbus-run-session-if-needed \
+        /usr/lib64/libexec/plasma-dbus-run-session-if-needed \
+        "$multi" \
+        /usr/lib/x86_64-linux-gnu/libexec/plasma-dbus-run-session-if-needed
+    do
+        [[ -x "$p" ]] && { printf '%s' "$p"; return 0; }
+    done
+    command -v plasma-dbus-run-session-if-needed 2>/dev/null || return 1
+}
+
+# Find Qt 6 qdbus across Arch (/usr/lib/qt6/bin/qdbus), Fedora (qdbus-qt6), and Debian/Ubuntu
+find_qdbus() {
+    local p multi="/usr/lib/$(uname -m)-linux-gnu/qt6/bin/qdbus"
+    for p in \
+        /usr/lib/qt6/bin/qdbus \
+        /usr/lib64/qt6/bin/qdbus \
+        "$multi" \
+        /usr/lib/x86_64-linux-gnu/qt6/bin/qdbus
+    do
+        [[ -x "$p" ]] && { printf '%s' "$p"; return 0; }
+    done
+    for p in qdbus6 qdbus-qt6 qdbus; do
+        command -v "$p" 2>/dev/null && return 0
     done
     return 1
 }
@@ -232,7 +265,7 @@ check_links() {
         "$prefix/lib/plugins/union/"*.so
     do
         [[ -e "$f" ]] || continue
-        errs="$(LD_LIBRARY_PATH="$ldpath" ldd -r "$f" 2>&1 | grep -E 'not found|undefined symbol' || true)"
+        errs="$(LC_ALL=C LD_LIBRARY_PATH="$ldpath" ldd -r "$f" 2>&1 | grep -E 'not found|undefined symbol' || true)"
         if [[ -n "$errs" ]]; then
             warn "Link issues in $f:"
             printf '%s\n' "$errs" >&2
@@ -332,6 +365,14 @@ if [[ "$MODE" == "verify" ]]; then
 
     if [[ -x /opt/tokamak/libexec/tokamak-session ]]; then
         ok "/opt/tokamak/libexec/tokamak-session is executable"
+        DBUS_REF="$(grep -oE '/[^[:space:]]*plasma-dbus-run-session-if-needed' /opt/tokamak/libexec/tokamak-session | head -n 1 || true)"
+        if [[ -n "$DBUS_REF" && -x "$DBUS_REF" ]]; then
+            ok "Session D-Bus helper exists: $DBUS_REF"
+        else
+            warn "Missing session D-Bus helper referenced by tokamak-session: ${DBUS_REF:-unknown}"
+            warn "Re-run install.sh with the latest version (or install plasma-workspace)."
+            VFAIL=1
+        fi
     else
         warn "/opt/tokamak/libexec/tokamak-session is missing or not executable"
         VFAIL=1
@@ -456,9 +497,13 @@ sys.stdout.write(data)
         fi
         echo "session_type=${XDG_SESSION_TYPE:-unknown}"
         echo "desktop_session=${DESKTOP_SESSION:-unknown}"
+        echo "locale=${LC_ALL:-${LANG:-unset}}"
+        echo "selinux=$(command -v getenforce >/dev/null 2>&1 && getenforce 2>/dev/null || echo unavailable)"
         echo "TOKAMAK=${TOKAMAK:-0}"
         echo "host_libdir=$HOST_LIBDIR"
         echo "host_qt=${HOST_QT_R:-unknown}"
+        echo "plasma_dbus_helper=$(find_plasma_dbus_helper || echo MISSING)"
+        echo "qdbus_bin=$(find_qdbus || echo MISSING)"
         echo '```'
         echo ""
 
@@ -476,6 +521,9 @@ sys.stdout.write(data)
             echo "tokamak_style=$(test -d /opt/tokamak/share/union/styles/tokamak && echo present || echo missing)"
             echo "bundled_kglobalacceld=$(list_matching_libs '/opt/tokamak/lib/libKGlobalAccelD.so.*.*')"
             echo "bundled_kconfigwidgets=$(list_matching_libs '/opt/tokamak/lib/libKF6ConfigWidgets.so.6.*.*')"
+            if [[ -f /opt/tokamak/libexec/tokamak-session ]]; then
+                echo "tokamak_session_helper=$(grep -oE '/[^[:space:]]*plasma-dbus-run-session-if-needed' /opt/tokamak/libexec/tokamak-session | head -n 1 || echo none)"
+            fi
         else
             echo "opt_tokamak=missing"
         fi
@@ -498,7 +546,7 @@ sys.stdout.write(data)
 
         echo "### Tools"
         echo '```text'
-        for t in bash python3 curl sha256sum udisksctl ldd nm systemd-run loginctl runuser qdbus6 notify-send sudo pkexec kreadconfig6; do
+        for t in bash python3 curl sha256sum udisksctl ldd nm systemd-run loginctl runuser qdbus6 qdbus-qt6 notify-send restorecon sudo pkexec kreadconfig6; do
             command -v "$t" >/dev/null 2>&1 && echo "$t=ok" || echo "$t=MISSING"
         done
         echo '```'
@@ -690,9 +738,9 @@ PY
 loop_attach() {
     local file="$1" offset="$2" size="$3" out dev
     if [[ -n "$offset" && -n "$size" ]]; then
-        out="$(udisksctl loop-setup -r -o "$offset" -s "$size" --no-partition-scan -f "$file")"
+        out="$(LC_ALL=C udisksctl loop-setup -r -o "$offset" -s "$size" --no-partition-scan -f "$file")"
     else
-        out="$(udisksctl loop-setup -r --no-partition-scan -f "$file")"
+        out="$(LC_ALL=C udisksctl loop-setup -r --no-partition-scan -f "$file")"
     fi
     dev="$(printf '%s\n' "$out" | sed -n 's/.* as \(\/dev\/loop[0-9]\+\).*/\1/p')"
     [[ -n "$dev" ]] || die "Failed to parse loop device from udisksctl output: $out"
@@ -701,7 +749,7 @@ loop_attach() {
 
 loop_mount() {
     local dev="$1" out mnt
-    out="$(udisksctl mount -t erofs -o ro -b "$dev")"
+    out="$(LC_ALL=C udisksctl mount -t erofs -o ro -b "$dev")"
     mnt="$(printf '%s\n' "$out" | sed -n 's/.* at \(.*\)$/\1/p')"
     [[ -n "$mnt" && -d "$mnt" ]] || die "Failed to parse mount point from udisksctl output: $out"
     printf '%s' "$mnt"
@@ -837,13 +885,13 @@ check_shim() {
     elif command -v nm >/dev/null 2>&1 && [[ -n "$src" && -f "$src" ]]; then
         # Exact check: undefined consumer symbols that src defines and host_lib lacks
         undef_syms="$(comm -12 \
-            <(nm -D -u "$consumer" 2>/dev/null | awk '{print $NF}' | sort -u) \
-            <(nm -D --defined-only "$src" 2>/dev/null | awk '{print $NF}' | sort -u) \
-            | comm -23 - <(nm -D --defined-only "$host_lib" 2>/dev/null | awk '{print $NF}' | sort -u) \
+            <(LC_ALL=C nm -D -u "$consumer" 2>/dev/null | awk '{print $NF}' | sort -u) \
+            <(LC_ALL=C nm -D --defined-only "$src" 2>/dev/null | awk '{print $NF}' | sort -u) \
+            | comm -23 - <(LC_ALL=C nm -D --defined-only "$host_lib" 2>/dev/null | awk '{print $NF}' | sort -u) \
             | head -n 1 || true)"
         [[ -n "$undef_syms" ]] && needed=1
     else
-        LD_LIBRARY_PATH="$TK_SRC/lib" ldd -r "$consumer" 2>&1 | grep -q 'undefined symbol:' && needed=1 || true
+        LC_ALL=C LD_LIBRARY_PATH="$TK_SRC/lib" ldd -r "$consumer" 2>&1 | grep -q 'undefined symbol:' && needed=1 || true
     fi
 
     [[ "$needed" -eq 1 ]] || return 0
@@ -890,12 +938,34 @@ emit_state_cmds() {
     printf 'STATEEOF\nchmod 644 %s/.tokamak-session-state\n' "$(sh_quote "$target_dir")"
 }
 
+# Detect host helper paths so tokamak-session works outside Arch (/usr/lib vs /usr/libexec, qdbus vs qdbus-qt6)
+HOST_DBUS_HELPER="$(find_plasma_dbus_helper || true)"
+if [[ -z "$HOST_DBUS_HELPER" ]]; then
+    warn "plasma-dbus-run-session-if-needed not found on host; Tokamak login needs plasma-workspace."
+elif [[ "$HOST_DBUS_HELPER" != "/usr/lib/plasma-dbus-run-session-if-needed" ]]; then
+    log "Will patch tokamak-session to use $HOST_DBUS_HELPER."
+fi
+HOST_QDBUS="$(find_qdbus || true)"
+if [[ -n "$HOST_QDBUS" && "$HOST_QDBUS" != "/usr/lib/qt6/bin/qdbus" ]]; then
+    log "Will patch plasma-restoresession.service to use $HOST_QDBUS."
+fi
+
 emit_stage_new_cmds() {
     local i
     printf 'rm -rf /opt/tokamak.new /opt/tokamak.old\n'
     printf 'cp -a %s /opt/tokamak.new\n' "$(sh_quote "$TK_SRC")"
     printf 'chown -R root:root /opt/tokamak.new\n'
     printf 'chmod 755 /opt/tokamak.new/libexec/tokamak-session\n'
+    if [[ -n "$HOST_DBUS_HELPER" && "$HOST_DBUS_HELPER" != "/usr/lib/plasma-dbus-run-session-if-needed" ]]; then
+        printf 'python3 -c %s /opt/tokamak.new/libexec/tokamak-session /usr/lib/plasma-dbus-run-session-if-needed %s\n' \
+            "$(sh_quote 'import sys; p,a,b=sys.argv[1:4]; s=open(p).read(); open(p,"w").write(s.replace(a,b))')" \
+            "$(sh_quote "$HOST_DBUS_HELPER")"
+    fi
+    if [[ -n "$HOST_QDBUS" && "$HOST_QDBUS" != "/usr/lib/qt6/bin/qdbus" ]]; then
+        printf 'if [ -f /opt/tokamak.new/lib/systemd/user/plasma-restoresession.service ]; then python3 -c %s /opt/tokamak.new/lib/systemd/user/plasma-restoresession.service /usr/lib/qt6/bin/qdbus %s; fi\n' \
+            "$(sh_quote 'import sys; p,a,b=sys.argv[1:4]; s=open(p).read(); open(p,"w").write(s.replace(a,b))')" \
+            "$(sh_quote "$HOST_QDBUS")"
+    fi
     for i in "${!SHIM_SRCS[@]}"; do
         printf 'install -Dm755 %s /opt/tokamak.new/lib/%s\n' \
             "$(sh_quote "${SHIM_SRCS[$i]}")" "$(sh_quote "${SHIM_NAMES[$i]}")"
@@ -903,6 +973,15 @@ emit_stage_new_cmds() {
             "$(sh_quote "${SHIM_NAMES[$i]}")" "$(sh_quote "${SHIM_SONAMES[$i]}")"
     done
     emit_state_cmds "/opt/tokamak.new"
+}
+
+emit_selinux_relabel_cmds() {
+    cat <<'SELINUXEOF'
+if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null || echo Disabled)" != "Disabled" ] \
+   && command -v restorecon >/dev/null 2>&1; then
+    restorecon -RF /opt/tokamak /usr/share/wayland-sessions/tokamak.desktop >/dev/null 2>&1 || true
+fi
+SELINUXEOF
 }
 
 emit_user_assets_cmds() {
@@ -977,7 +1056,7 @@ if [[ "${TOKAMAK:-0}" == "1" ]]; then
 
     SESSION_ID="${XDG_SESSION_ID:-}"
     if [[ -z "$SESSION_ID" ]]; then
-        SESSION_ID="$(loginctl list-sessions --no-legend 2>/dev/null \
+        SESSION_ID="$(LC_ALL=C loginctl list-sessions --no-legend 2>/dev/null \
             | awk -v u="$(id -un)" '$3==u && $5!="closing" {print $1; exit}' || true)"
     fi
     [[ -n "$SESSION_ID" ]] || die "Could not determine your current loginctl session ID."
@@ -1028,6 +1107,11 @@ if [ -f /run/tokamak-desktop.staged ]; then
     rm -f /run/tokamak-desktop.staged
     echo "Updated /usr/share/wayland-sessions/tokamak.desktop"
 fi
+if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null || echo Disabled)" != "Disabled" ] \
+   && command -v restorecon >/dev/null 2>&1; then
+    restorecon -RF /opt/tokamak /usr/share/wayland-sessions/tokamak.desktop >/dev/null 2>&1 || true
+    echo "Restored SELinux labels"
+fi
 if [ -f /run/tokamak-update-assets.sh ]; then
     if command -v runuser >/dev/null 2>&1; then
         if runuser -u "$TARGET_USER" -- /bin/sh /run/tokamak-update-assets.sh; then
@@ -1055,7 +1139,7 @@ SWAPBODY
     if [[ "$STAGE_MODE" == "logout" ]]; then
         log "Logging out now. Swap finishes in ~1 second once the session closes — log right back into Tokamak."
         sleep 1
-        if command -v qdbus6 >/dev/null 2>&1 && qdbus6 org.kde.Shutdown /Shutdown org.kde.Shutdown.logout >/dev/null 2>&1; then
+        if [[ -n "$HOST_QDBUS" ]] && "$HOST_QDBUS" org.kde.Shutdown /Shutdown org.kde.Shutdown.logout >/dev/null 2>&1; then
             exit 0
         fi
         loginctl terminate-session "$SESSION_ID"
@@ -1081,6 +1165,7 @@ else
 fi
 SWAPINLINE
     printf 'install -Dm644 %s /usr/share/wayland-sessions/tokamak.desktop\n' "$(sh_quote "$DESKTOP_SRC")"
+    emit_selinux_relabel_cmds
 } > "$STAGE_SCRIPT"
 chmod 755 "$STAGE_SCRIPT"
 
