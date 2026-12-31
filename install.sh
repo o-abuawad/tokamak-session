@@ -3,1087 +3,1505 @@
 # without touching /usr. Fetches official builds from https://nicco.love/tokamak/#desktop
 set -euo pipefail
 
-DOWNLOAD_JSON_URL="https://nicco.love/tokamak/download.json"
-R2_BASE_URL="https://pub-839752acc89245aba416d6ab3ea4aa2d.r2.dev"
-USER_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
-CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/tokamak-session"
-DATA_DIR="${USER_DATA_DIR}/tokamak-session"
-SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-STATE_FILE="/opt/tokamak/.tokamak-session-state"
-TIMER_NAME="tokamak-update-check"
-
-INPUT_PATH=""
-MODE="install"        # install | check | update | verify | report | enable-timer | disable-timer
-DRY_RUN=0
-FORCE=0
-COPY_USER_ASSETS=1
-NOTIFY=0
-STAGE_MODE=""         # "" | logout | on-logout
-
-BASE_LOOP=""
-BASE_MNT=""
-EXT_LOOP=""
-EXT_MNT=""
-RAW_LOOP=""
-RAW_MNT=""
-STAGE_SCRIPT=""
-ASSET_SCRIPT=""
-TMP_SHIM_DIR=""
-
-log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
-ok()   { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*" >&2; }
-die()  { printf '\033[1;31m[ERR]\033[0m %s\n' "$*" >&2; exit 1; }
-
-usage() {
-    cat <<'EOF'
-Usage: install.sh [OPTIONS] [PATH_TO_TOKAMAK_RAW_OR_ISO]
-
-Installs or updates /opt/tokamak and /usr/share/wayland-sessions/tokamak.desktop
-from a Tokamak .raw (~545 MB) or KDE Linux ISO (~8.5 GB). Without a path, looks
-for a single ~/Downloads/tokamak*.{raw,iso}.
-
-Commands:
-  --check                Check upstream download.json and .raw.sha256 (read-only)
-  --update               Download latest tokamak_<version>.raw (~545 MB) and install/stage
-  --verify               Check /opt/tokamak, desktop entry, Qt ABI, links, assets, overrides
-  --report               Print a redacted Markdown debug report to stdout
-  --enable-auto-check    Enable notify-only systemd user timer (default OFF; every 6h)
-  --disable-auto-check   Disable and remove the update-check timer
-
-Options:
-  --dry-run              Check Qt, shims, and links without installing (with --update, still caches .raw)
-  --force                Reinstall even if up to date, or skip Qt mismatch prompt
-  --no-user-assets       Skip copying theme assets into ~/.local/share/
-  --stage-logout         Inside Tokamak: stage update, log out now, swap on exit
-  --stage-on-logout      Inside Tokamak: stage update and swap on next logout
-  --notify               With --check: send desktop notification when an update is ready
-  -h, --help             Show this help message
-EOF
-}
-
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --check)               MODE="check" ;;
-        --verify)              MODE="verify" ;;
-        --report)              MODE="report" ;;
-        --update)              MODE="update" ;;
-        --enable-auto-check)   MODE="enable-timer" ;;
-        --disable-auto-check)  MODE="disable-timer" ;;
-        --dry-run)             DRY_RUN=1 ;;
-        --force)               FORCE=1 ;;
-        --no-user-assets)      COPY_USER_ASSETS=0 ;;
-        --notify)              NOTIFY=1 ;;
-        --stage-logout)        STAGE_MODE="logout" ;;
-        --stage-on-logout)     STAGE_MODE="on-logout" ;;
-        -h|--help)             usage; exit 0 ;;
-        -*)                    die "Unknown option: $1 (try --help)" ;;
-        *)
-            [[ -n "$INPUT_PATH" ]] && die "Multiple paths specified: '$INPUT_PATH' and '$1'"
-            INPUT_PATH="$1"
-            ;;
-    esac
-    shift
-done
-
-cleanup() {
-    local rc=$?
-    set +e
-    [[ -n "$STAGE_SCRIPT" && -f "$STAGE_SCRIPT" ]] && rm -f "$STAGE_SCRIPT"
-    [[ -n "$ASSET_SCRIPT" && -f "$ASSET_SCRIPT" ]] && rm -f "$ASSET_SCRIPT"
-    [[ -n "$TMP_SHIM_DIR" && -d "$TMP_SHIM_DIR" ]] && rm -rf "$TMP_SHIM_DIR"
-    for loop_dev in "$RAW_LOOP" "$EXT_LOOP" "$BASE_LOOP"; do
-        if [[ -n "$loop_dev" ]]; then
-            udisksctl unmount -b "$loop_dev" >/dev/null 2>&1 || true
-            udisksctl loop-delete -b "$loop_dev" >/dev/null 2>&1 || true
-        fi
-    done
-    exit "$rc"
-}
-trap cleanup EXIT
-
-# POSIX single-quote helper (safe under dash and with spaces or '$' in paths)
-sh_quote() {
-    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
-}
-
-run_privileged() {
-    local script="$1"
-    if [[ -t 0 || -t 1 ]] && command -v sudo >/dev/null 2>&1; then
-        if ! sudo sh "$script"; then
-            command -v pkexec >/dev/null 2>&1 && pkexec sh "$script" || die "Privilege elevation failed."
-        fi
-    elif command -v pkexec >/dev/null 2>&1; then
-        pkexec sh "$script"
-    elif command -v sudo >/dev/null 2>&1; then
-        sudo sh "$script"
-    else
-        die "Neither sudo nor pkexec is available."
-    fi
-}
-
-# Read a key=value entry from /opt/tokamak/.tokamak-session-state
-read_state() {
-    local key="$1"
-    [[ -f "$STATE_FILE" ]] || return 0
-    sed -n "s/^${key}=//p" "$STATE_FILE" | head -n 1 || true
-}
-
-# Fetch latest version, build timestamp, fix count, .raw URL, SHA-256, and size (MB)
-fetch_remote_meta() {
-    command -v curl >/dev/null 2>&1 || die "Required command not found: curl"
-    command -v python3 >/dev/null 2>&1 || die "Required command not found: python3"
-
-    local json sha_line
-    json="$(curl -fsSL --max-time 20 "$DOWNLOAD_JSON_URL")" || die "Failed to fetch $DOWNLOAD_JSON_URL"
-    REMOTE_META="$(python3 - "$json" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-print(d.get("version", ""))
-print(d.get("built", ""))
-print(d.get("fixes_in", ""))
-PY
-)" || die "Failed to parse $DOWNLOAD_JSON_URL"
-
-    mapfile -t _meta_lines <<< "$REMOTE_META"
-    REMOTE_VERSION="${_meta_lines[0]:-}"
-    REMOTE_BUILT="${_meta_lines[1]:-}"
-    REMOTE_FIXES="${_meta_lines[2]:-}"
-    [[ -n "$REMOTE_VERSION" ]] || die "Could not determine latest Tokamak version from download.json."
-
-    REMOTE_RAW_URL="${R2_BASE_URL}/tokamak_${REMOTE_VERSION}.raw"
-    REMOTE_SHA_URL="${REMOTE_RAW_URL}.sha256"
-
-    sha_line="$(curl -fsSL --max-time 20 "$REMOTE_SHA_URL")" || die "Failed to fetch $REMOTE_SHA_URL"
-    REMOTE_SHA256="$(printf '%s\n' "$sha_line" | awk '{print $1}' | head -n 1)"
-    [[ "$REMOTE_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid SHA-256 from $REMOTE_SHA_URL: $sha_line"
-
-    REMOTE_RAW_BYTES="$(LC_ALL=C curl -fsSLI --max-time 20 "$REMOTE_RAW_URL" 2>/dev/null \
-        | awk -F': ' 'tolower($1)=="content-length"{gsub(/\r/,"",$2); val=$2} END{print val}' || true)"
-    if [[ "$REMOTE_RAW_BYTES" =~ ^[0-9]+$ ]]; then
-        REMOTE_RAW_MB="$(( (REMOTE_RAW_BYTES + 524288) / 1048576 ))"
-    else
-        REMOTE_RAW_MB="?"
-    fi
-}
-
-# Detect host libdir across Arch (/usr/lib), Debian/Ubuntu (/usr/lib/<arch>-linux-gnu), and Fedora (/usr/lib64)
-detect_host_libdir() {
-    local d multi="/usr/lib/$(uname -m)-linux-gnu" match
-    shopt -s nullglob
-    for d in /usr/lib "$multi" /usr/lib/x86_64-linux-gnu /usr/lib64; do
-        match=("$d"/libQt6Core.so.6.*.*)
-        if [[ ${#match[@]} -gt 0 ]]; then
-            shopt -u nullglob
-            printf '%s' "$d"
-            return 0
-        fi
-    done
-    shopt -u nullglob
-    printf '/usr/lib'
-}
-
-find_host_lib() {
-    local soname="$1" d multi="/usr/lib/$(uname -m)-linux-gnu"
-    for d in "$(detect_host_libdir)" /usr/lib "$multi" /usr/lib/x86_64-linux-gnu /usr/lib64; do
-        if [[ -e "$d/$soname" ]]; then
-            printf '%s' "$d/$soname"
-            return 0
-        fi
-    done
-    return 1
-}
-
-# Find Plasma's D-Bus wrapper across Arch (/usr/lib), Fedora/openSUSE (/usr/libexec), and Debian/Ubuntu
-find_plasma_dbus_helper() {
-    local p multi="/usr/lib/$(uname -m)-linux-gnu/libexec/plasma-dbus-run-session-if-needed"
-    for p in \
-        /usr/lib/plasma-dbus-run-session-if-needed \
-        /usr/libexec/plasma-dbus-run-session-if-needed \
-        /usr/lib64/plasma-dbus-run-session-if-needed \
-        /usr/lib64/libexec/plasma-dbus-run-session-if-needed \
-        "$multi" \
-        /usr/lib/x86_64-linux-gnu/libexec/plasma-dbus-run-session-if-needed
-    do
-        [[ -x "$p" ]] && { printf '%s' "$p"; return 0; }
-    done
-    command -v plasma-dbus-run-session-if-needed 2>/dev/null || return 1
-}
-
-# Find Qt 6 qdbus across Arch (/usr/lib/qt6/bin/qdbus), Fedora (qdbus-qt6), and Debian/Ubuntu
-find_qdbus() {
-    local p multi="/usr/lib/$(uname -m)-linux-gnu/qt6/bin/qdbus"
-    for p in \
-        /usr/lib/qt6/bin/qdbus \
-        /usr/lib64/qt6/bin/qdbus \
-        "$multi" \
-        /usr/lib/x86_64-linux-gnu/qt6/bin/qdbus
-    do
-        [[ -x "$p" ]] && { printf '%s' "$p"; return 0; }
-    done
-    for p in qdbus6 qdbus-qt6 qdbus; do
-        command -v "$p" 2>/dev/null && return 0
-    done
-    return 1
-}
-
-qt_ver() {
-    local libdir="$1" f matches
-    shopt -s nullglob
-    matches=("$libdir"/libQt6Core.so.6.*.*)
-    shopt -u nullglob
-    [[ ${#matches[@]} -gt 0 ]] || return 0
-    f="${matches[0]##*/}"
-    printf '%s' "${f#libQt6Core.so.}"
-}
-
-list_matching_libs() {
-    local pattern="$1" out="" f
-    shopt -s nullglob
-    for f in $pattern; do
-        out+="${out:+,}${f##*/}"
-    done
-    shopt -u nullglob
-    printf '%s' "${out:-none}"
-}
-
-# Verify shared-library links across core binaries and Union plugins
-check_links() {
-    local prefix="$1" ldpath="$2" fail=0 f errs
-    for f in \
-        "$prefix/bin/kwin_wayland" \
-        "$prefix/bin/kwin_wayland_wrapper" \
-        "$prefix/bin/plasmashell" \
-        "$prefix/bin/startplasma-wayland" \
-        "$prefix/bin/systemsettings" \
-        "$prefix/bin/dolphin" \
-        "$prefix/bin/krunner" \
-        "$prefix/bin/kded6" \
-        "$prefix/lib/libkwin.so.6" \
-        "$prefix/lib/libUnion.so.6" \
-        "$prefix/lib/plugins/styles/UnionWidgetsStyle.so" \
-        "$prefix/lib/plugins/union/"*.so
-    do
-        [[ -e "$f" ]] || continue
-        errs="$(LC_ALL=C LD_LIBRARY_PATH="$ldpath" ldd -r "$f" 2>&1 | grep -E 'not found|undefined symbol' || true)"
-        if [[ -n "$errs" ]]; then
-            warn "Link issues in $f:"
-            printf '%s\n' "$errs" >&2
-            fail=1
-        else
-            ok "$f"
-        fi
-    done
-    return "$fail"
-}
-
-# Install and enable the notify-only systemd user timer
-enable_auto_check() {
-    command -v systemctl >/dev/null 2>&1 || die "systemctl is required for --enable-auto-check."
-    command -v curl >/dev/null 2>&1 || die "curl is required for --enable-auto-check."
-    mkdir -p "$DATA_DIR" "$SYSTEMD_USER_DIR" "$CACHE_DIR"
-
-    # Guard against curl | bash where $0 can resolve to /usr/bin/bash
-    local self_src="${BASH_SOURCE[0]:-}"
-    if [[ -n "$self_src" && -f "$self_src" && "$self_src" != /dev/fd/* ]]; then
-        install -m 755 "$(readlink -f "$self_src")" "$DATA_DIR/install.sh"
-    else
-        curl -fsSL -o "$DATA_DIR/install.sh" \
-            "https://raw.githubusercontent.com/o-abuawad/tokamak-session/main/install.sh"
-        chmod 755 "$DATA_DIR/install.sh"
-    fi
-
-    cat > "$SYSTEMD_USER_DIR/${TIMER_NAME}.service" <<EOF
-[Unit]
-Description=Check for new Tokamak desktop builds
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=$DATA_DIR/install.sh --check --notify
-EOF
-
-    cat > "$SYSTEMD_USER_DIR/${TIMER_NAME}.timer" <<EOF
-[Unit]
-Description=Periodically check for new Tokamak desktop builds
-
-[Timer]
-OnStartupSec=2min
-OnUnitActiveSec=6h
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOF
-
-    systemctl --user daemon-reload
-    systemctl --user enable --now "${TIMER_NAME}.timer"
-    ok "Enabled ${TIMER_NAME}.timer (checks 2 min after login and every 6 hours)."
-    log "Notifications only (no background downloads). Run '$DATA_DIR/install.sh --update' when notified."
-}
-
-# --- Timer enable / disable ---------------------------------------------------
-if [[ "$MODE" == "enable-timer" ]]; then
-    enable_auto_check
-    exit 0
-fi
-
-if [[ "$MODE" == "disable-timer" ]]; then
-    command -v systemctl >/dev/null 2>&1 && systemctl --user disable --now "${TIMER_NAME}.timer" >/dev/null 2>&1 || true
-    rm -f "$SYSTEMD_USER_DIR/${TIMER_NAME}.service" "$SYSTEMD_USER_DIR/${TIMER_NAME}.timer"
-    rm -rf "$DATA_DIR"
-    command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload || true
-    ok "Disabled and removed ${TIMER_NAME}.timer."
-    exit 0
-fi
-
-# --- Verify mode (read-only) --------------------------------------------------
-if [[ "$MODE" == "verify" ]]; then
-    VFAIL=0
-    log "Verifying Tokamak installation..."
-
-    if [[ ! -d /opt/tokamak ]]; then
-        warn "/opt/tokamak is not installed."
-        exit 1
-    fi
-    ok "/opt/tokamak exists"
-
-    if [[ -f "$STATE_FILE" ]]; then
-        log "Installed build state:"
-        sed 's/^/    /' "$STATE_FILE"
-    else
-        warn "No .tokamak-session-state found (run --update once to record checksum)."
-    fi
-
-    DESKTOP_ENTRY="/usr/share/wayland-sessions/tokamak.desktop"
-    if [[ -f "$DESKTOP_ENTRY" ]] && grep -q '^Exec=/opt/tokamak/libexec/tokamak-session$' "$DESKTOP_ENTRY"; then
-        ok "$DESKTOP_ENTRY"
-    else
-        warn "Missing or unexpected $DESKTOP_ENTRY"
-        VFAIL=1
-    fi
-
-    if [[ -x /opt/tokamak/libexec/tokamak-session ]]; then
-        ok "/opt/tokamak/libexec/tokamak-session is executable"
-        DBUS_REF="$(grep -oE '/[^[:space:]]*plasma-dbus-run-session-if-needed' /opt/tokamak/libexec/tokamak-session | head -n 1 || true)"
-        if [[ -n "$DBUS_REF" && -x "$DBUS_REF" ]]; then
-            ok "Session D-Bus helper exists: $DBUS_REF"
-        else
-            warn "Missing session D-Bus helper referenced by tokamak-session: ${DBUS_REF:-unknown}"
-            warn "Re-run install.sh with the latest version (or install plasma-workspace)."
-            VFAIL=1
-        fi
-    else
-        warn "/opt/tokamak/libexec/tokamak-session is missing or not executable"
-        VFAIL=1
-    fi
-
-    if [[ -d /opt/tokamak/share/union/styles/tokamak ]]; then
-        ok "Tokamak Union style present (/opt/tokamak/share/union/styles/tokamak)"
-    else
-        warn "Tokamak Union style missing (/opt/tokamak/share/union/styles/tokamak)"
-        VFAIL=1
-    fi
-
-    HOST_LIBDIR="$(detect_host_libdir)"
-    TK_QT="$(qt_ver /opt/tokamak/lib)"
-    HOST_QT="$(qt_ver "$HOST_LIBDIR")"
-    if [[ -n "$TK_QT" && -n "$HOST_QT" && "$TK_QT" == "$HOST_QT" ]]; then
-        ok "Qt version match: Tokamak $TK_QT == Host $HOST_QT ($HOST_LIBDIR)"
-    else
-        warn "Qt version mismatch (Tokamak: ${TK_QT:-unknown}, Host: ${HOST_QT:-unknown} in $HOST_LIBDIR)"
-        VFAIL=1
-    fi
-
-    log "Checking core binary and Union plugin links..."
-    command -v ldd >/dev/null 2>&1 || die "Required command not found: ldd"
-    check_links /opt/tokamak /opt/tokamak/lib || VFAIL=1
-
-    log "Checking user-space theme assets and overrides..."
-    for asset in \
-        "$USER_DATA_DIR/icons/tokamak" \
-        "$USER_DATA_DIR/plasma/desktoptheme/union" \
-        "$USER_DATA_DIR/union/styles/tokamak"
-    do
-        [[ -e "$asset" ]] && ok "$asset" || warn "Missing user asset (skipped with --no-user-assets): $asset"
-    done
-
-    if [[ -f "$USER_DATA_DIR/color-schemes/TokamakDark.colors" || -f "$USER_DATA_DIR/color-schemes/TokamakLight.colors" ]]; then
-        ok "$USER_DATA_DIR/color-schemes/Tokamak*.colors"
-    else
-        warn "Missing Tokamak color schemes in $USER_DATA_DIR/color-schemes/"
-    fi
-
-    if [[ -d "$USER_DATA_DIR/plasma/look-and-feel/org.kde.tokamakdark.desktop" || -d "$USER_DATA_DIR/plasma/look-and-feel/org.kde.tokamak.desktop" ]]; then
-        ok "$USER_DATA_DIR/plasma/look-and-feel/org.kde.tokamak*.desktop"
-    else
-        warn "Missing Tokamak Look-and-Feel packages in $USER_DATA_DIR/plasma/look-and-feel/"
-    fi
-
-    if [[ -d "$USER_DATA_DIR/plasma/shells/org.kde.plasma.desktop" ]]; then
-        warn "Shadowing shell override detected: $USER_DATA_DIR/plasma/shells/org.kde.plasma.desktop"
-        warn "This can override Tokamak's Panel.qml and break fullscreen panel hiding."
-    else
-        ok "No shadowing shell override in $USER_DATA_DIR/plasma/shells/"
-    fi
-
-    if [[ "${TOKAMAK:-0}" == "1" ]]; then
-        log "Live Tokamak session detected; checking running processes..."
-        for proc in kwin_wayland plasmashell; do
-            pid="$(pidof "$proc" 2>/dev/null | awk '{print $1}' || true)"
-            if [[ -n "$pid" ]]; then
-                exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
-                if [[ "$exe" == /opt/tokamak/* ]]; then
-                    ok "$proc running from $exe"
-                else
-                    warn "$proc running from $exe (expected /opt/tokamak/...)"
-                    VFAIL=1
-                fi
-            fi
-        done
-    fi
-
-    if command -v systemctl >/dev/null 2>&1; then
-        if systemctl --user is-enabled "${TIMER_NAME}.timer" >/dev/null 2>&1; then
-            ok "Update-check timer: enabled"
-        else
-            log "Update-check timer: disabled (enable with --enable-auto-check)"
-        fi
-    fi
-
-    if [[ "$VFAIL" -eq 0 ]]; then
-        ok "Verification passed."
-        exit 0
-    fi
-    warn "Verification found one or more issues above."
+command -v python3 >/dev/null 2>&1 || {
+    printf '\033[1;31m[ERR]\033[0m Required command not found: python3\n' >&2
     exit 1
-fi
+}
 
-# --- Debug report mode (read-only, redacted Markdown) -------------------------
-if [[ "$MODE" == "report" ]]; then
-    redact() {
-        local u
-        u="$(id -un 2>/dev/null || true)"
-        python3 -c '
+_TOKAMAK_SELF="${BASH_SOURCE[0]:-}"
+_TOKAMAK_PY="$(mktemp /tmp/tokamak-session.XXXXXX.py)"
+trap 'rm -f "$_TOKAMAK_PY"' EXIT
+
+cat <<'__TOKAMAK_PY__' > "$_TOKAMAK_PY"
+import argparse
+import glob
+import hashlib
+import json
+import os
+import platform
+import pwd
+import re
+import shutil
+import signal
+import stat
+import struct
+import subprocess
 import sys
-home, user = sys.argv[1], sys.argv[2]
-data = sys.stdin.read()
-if home:
-    data = data.replace(home, "~")
-if user:
-    data = data.replace(f"/home/{user}", "~").replace(f"user/{user}", "user/<user>")
-    data = data.replace(f"User={user}", "User=<user>")
-sys.stdout.write(data)
-' "$HOME" "$u"
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DOWNLOAD_JSON_URL = "https://nicco.love/tokamak/download.json"
+R2_BASE_URL = "https://pub-839752acc89245aba416d6ab3ea4aa2d.r2.dev"
+RAW_INSTALL_URL = "https://raw.githubusercontent.com/o-abuawad/tokamak-session/main/install.sh"
+
+OPT_DIR = Path("/opt/tokamak")
+OPT_NEW = Path("/opt/tokamak.new")
+OPT_OLD = Path("/opt/tokamak.old")
+STATE_FILE = OPT_DIR / ".tokamak-session-state"
+COMPAT_FILE = OPT_DIR / ".tokamak-compat.json"
+DESKTOP_ENTRY = Path("/usr/share/wayland-sessions/tokamak.desktop")
+SWAP_LOG = Path("/var/log/tokamak-session-swap.log")
+TIMER_NAME = "tokamak-update-check"
+
+# Libraries that must never be copied from an ISO base image onto a host
+CORE_SYSTEM_LIB_PREFIXES = (
+    "libc.so", "libm.so", "libpthread.so", "libdl.so", "librt.so",
+    "libgcc_s.so", "libstdc++.so", "ld-linux", "libresolv.so",
+    "libGL", "libEGL", "libGLES", "libOpenGL", "libvulkan", "libdrm", "libgbm",
+    "libwayland-", "libX11", "libxcb", "libxkbcommon",
+    "libdbus-1", "libsystemd", "libudev", "libpam", "libpolkit",
+    "libpipewire", "libpulse",
+)
+
+# Same-ABI cross-distro SONAME aliases (safe to symlink inside /opt/tokamak/lib)
+SONAME_ALIASES = {
+    "libbz2.so.1.0": ("libbz2.so.1",),
+    "liblmdb.so": ("liblmdb.so.0", "liblmdb.so.0.0.0"),
+}
+
+# Unbundled Qt 6 / KDE libraries needed in isolated-qt mode (excludes WebEngine/Designer/Quick3D bloat)
+ISOLATED_QT_LIBS = (
+    "libQt6Concurrent.so.6",
+    "libQt6Core5Compat.so.6",
+    "libQt6EglFSDeviceIntegration.so.6",
+    "libQt6EglFsKmsGbmSupport.so.6",
+    "libQt6EglFsKmsSupport.so.6",
+    "libQt6Multimedia.so.6",
+    "libQt6MultimediaQuick.so.6",
+    "libQt6MultimediaWidgets.so.6",
+    "libQt6NetworkAuth.so.6",
+    "libQt6OpenGL.so.6",
+    "libQt6OpenGLWidgets.so.6",
+    "libQt6Positioning.so.6",
+    "libQt6PositioningQuick.so.6",
+    "libQt6PrintSupport.so.6",
+    "libQt6Sql.so.6",
+    "libQt6SvgWidgets.so.6",
+    "libQt6Test.so.6",
+    "libQt6TextToSpeech.so.6",
+    "libQt6UiTools.so.6",
+    "libQt6WebChannel.so.6",
+    "libQt6WebChannelQuick.so.6",
+    "libQt6WebSockets.so.6",
+    "libQt6WebView.so.6",
+    "libQt6WebViewQuick.so.6",
+    "libQt6WlShellIntegration.so.6",
+    "libQt6XcbQpa.so.6",
+    "libQt6Xml.so.6",
+    "libKWaylandClient.so.6",
+    "libKF6PurposeWidgets.so.6",
+)
+
+# Full Qt 6 plugin subdirs copied into /opt/tokamak/lib/qt6/plugins in isolated-qt mode
+ISOLATED_QT_PLUGIN_DIRS = (
+    "platforms",
+    "iconengines",
+    "wayland-decoration-client",
+    "wayland-graphics-integration-client",
+    "wayland-shell-integration",
+    "platforminputcontexts",
+    "tls",
+    "xcbglintegrations",
+    "networkinformation",
+    "generic",
+    "printsupport",
+    "egldeviceintegrations",
+    "position",
+    "webview",
+    "multimedia",
+    "texttospeech",
+)
+
+# Curated plugin subdirs (avoid pulling OpenEXR/JXL/RAW camera codecs or DB drivers)
+ISOLATED_QT_CURATED_PLUGINS = {
+    "imageformats": "libq*.so",
+    "sqldrivers": "libqsqlite.so",
+}
+
+# Core Qt 6 QML modules copied into /opt/tokamak/lib/qt6/qml in isolated-qt mode
+ISOLATED_QT_QML_ENTRIES = (
+    "Qt",
+    "QML",
+    "QtCore",
+    "QtNetwork",
+    "QtQml",
+    "QtQuick",
+    "Qt5Compat",
+    "QtMultimedia",
+    "builtins.qmltypes",
+    "jsroot.qmltypes",
+)
+
+# Core login/desktop targets scanned for linker errors
+CRITICAL_REL_TARGETS = (
+    "bin/startplasma-wayland",
+    "bin/kwin_wayland",
+    "bin/kwin_wayland_wrapper",
+    "bin/plasmashell",
+    "bin/kded6",
+    "lib/libkwin.so.6",
+    "lib/libUnion.so.6",
+    "lib/plugins/styles/UnionWidgetsStyle.so",
+    "lib/plugins/union/union-platform-plasma.so",
+)
+
+EXTRA_REL_TARGETS = (
+    "bin/ksmserver",
+    "bin/ksplashqml",
+    "bin/systemsettings",
+    "bin/dolphin",
+    "bin/krunner",
+    "lib/libexec/kactivitymanagerd",
+    "lib/libexec/xdg-desktop-portal-kde",
+    "lib/libexec/org_kde_powerdevil",
+    "lib/libexec/polkit-kde-authentication-agent-1",
+    "lib/libexec/kscreenlocker_greet",
+    "lib/qml/org/kde/plasma/private/digitalclock/libdigitalclockplugin.so",
+    "lib/qml/org/kde/plasma/private/kicker/libkickerplugin.so",
+)
+
+# Distro package hints for common missing non-core libraries
+PKG_HINTS = {
+    "dnf": {
+        "libmd4c.so.0": "md4c",
+        "libbz2.so.1.0": "bzip2-libs",
+        "liblmdb.so": "lmdb-libs",
+        "libcanberra.so.0": "libcanberra",
+        "liburing.so.2": "liburing",
+        "libb2.so.1": "libb2",
+        "libdouble-conversion.so.3": "double-conversion",
+        "libxcvt.so.0": "libxcvt",
+    },
+    "zypper": {
+        "libmd4c.so.0": "libmd4c0",
+        "libbz2.so.1.0": "libbz2-1",
+        "libcanberra.so.0": "libcanberra0",
+        "liburing.so.2": "liburing2",
+    },
+    "apt": {
+        "libmd4c.so.0": "libmd4c0",
+        "libbz2.so.1.0": "libbz2-1.0",
+        "liblmdb.so": "liblmdb0",
+        "libcanberra.so.0": "libcanberra0",
+        "liburing.so.2": "liburing2",
+        "libb2.so.1": "libb2-1",
+        "libdouble-conversion.so.3": "libdouble-conversion3",
+        "libxcvt.so.0": "libxcvt0",
+    },
+    "pacman": {
+        "libmd4c.so.0": "md4c",
+    },
+}
+
+
+# --- Logging and TTY helpers --------------------------------------------------
+
+def _color(code: str, text: str) -> str:
+    if sys.stdout.isatty():
+        return f"\033[{code}m{text}\033[0m"
+    return text
+
+
+def log(msg: str) -> None:
+    print(f"{_color('1;34', '==>')} {msg}", flush=True)
+
+
+def ok(msg: str) -> None:
+    print(f"{_color('1;32', '[OK]')} {msg}", flush=True)
+
+
+def warn(msg: str) -> None:
+    tag = "\033[1;33m[WARN]\033[0m" if sys.stderr.isatty() else "[WARN]"
+    print(f"{tag} {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg: str, code: int = 1) -> None:
+    tag = "\033[1;31m[ERR]\033[0m" if sys.stderr.isatty() else "[ERR]"
+    print(f"{tag} {msg}", file=sys.stderr, flush=True)
+    raise SystemExit(code)
+
+
+def has_tty() -> bool:
+    if sys.stdin.isatty():
+        return True
+    try:
+        with open("/dev/tty", "r", encoding="utf-8"):
+            return True
+    except OSError:
+        return False
+
+
+def prompt_tty(prompt: str) -> str:
+    """Read interactive user input even when script was invoked via curl | bash."""
+    if sys.stdin.isatty():
+        return input(prompt).strip()
+    with open("/dev/tty", "r", encoding="utf-8") as tty_in, open("/dev/tty", "w", encoding="utf-8") as tty_out:
+        tty_out.write(prompt)
+        tty_out.flush()
+        return tty_in.readline().strip()
+
+
+def run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, check: bool = False) -> subprocess.CompletedProcess:
+    merged = os.environ.copy()
+    merged["LC_ALL"] = "C"
+    if env:
+        for k, v in env.items():
+            if v is None:
+                merged.pop(k, None)
+            else:
+                merged[k] = v
+    return subprocess.run(cmd, capture_output=True, text=True, env=merged, check=check)
+
+
+def sh_quote(s: str) -> str:
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+# --- ELF64 ABI inspector (stdlib-only, no readelf/nm dependency) --------------
+
+def parse_ver_tuple(ver: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", ver)
+    return tuple(int(n) for n in nums) if nums else ()
+
+
+def read_elf_abi(path: str | Path) -> dict:
+    """Parse ELF64 machine, DT_NEEDED, SHT_GNU_verdef, and SHT_GNU_verneed."""
+    result = {
+        "valid": False,
+        "machine": 0,
+        "needed": [],
+        "verdef": set(),
+        "verneed": {},
     }
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return result
 
-    HOST_LIBDIR="$(detect_host_libdir)"
-    HOST_QT_R="$(qt_ver "$HOST_LIBDIR")"
-    TK_QT_R="$(qt_ver /opt/tokamak/lib)"
-    {
-        echo "## tokamak-session debug report"
-        echo ""
-        echo "### System"
-        echo '```text'
-        [[ -r /etc/os-release ]] && grep -E '^(PRETTY_NAME|ID|VERSION_ID)=' /etc/os-release || true
-        echo "kernel=$(uname -r)"
-        echo "arch=$(uname -m)"
-        if grep -qw erofs /proc/filesystems 2>/dev/null; then
-            echo "erofs=loaded"
-        elif command -v modinfo >/dev/null 2>&1 && modinfo erofs >/dev/null 2>&1; then
-            echo "erofs=module-available"
-        else
-            echo "erofs=missing"
-        fi
-        echo "session_type=${XDG_SESSION_TYPE:-unknown}"
-        echo "desktop_session=${DESKTOP_SESSION:-unknown}"
-        echo "locale=${LC_ALL:-${LANG:-unset}}"
-        echo "selinux=$(command -v getenforce >/dev/null 2>&1 && getenforce 2>/dev/null || echo unavailable)"
-        echo "TOKAMAK=${TOKAMAK:-0}"
-        echo "host_libdir=$HOST_LIBDIR"
-        echo "host_qt=${HOST_QT_R:-unknown}"
-        echo "plasma_dbus_helper=$(find_plasma_dbus_helper || echo MISSING)"
-        echo "qdbus_bin=$(find_qdbus || echo MISSING)"
-        echo '```'
-        echo ""
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return result
 
-        echo "### Tokamak Install"
-        echo '```text'
-        if [[ -d /opt/tokamak ]]; then
-            echo "opt_tokamak=present"
-            if [[ -f "$STATE_FILE" ]]; then
-                echo "--- .tokamak-session-state ---"
-                cat "$STATE_FILE"
-            else
-                echo "state_file=missing"
-            fi
-            echo "tokamak_qt=${TK_QT_R:-unknown}"
-            echo "tokamak_style=$(test -d /opt/tokamak/share/union/styles/tokamak && echo present || echo missing)"
-            echo "bundled_kglobalacceld=$(list_matching_libs '/opt/tokamak/lib/libKGlobalAccelD.so.*.*')"
-            echo "bundled_kconfigwidgets=$(list_matching_libs '/opt/tokamak/lib/libKF6ConfigWidgets.so.6.*.*')"
-            if [[ -f /opt/tokamak/libexec/tokamak-session ]]; then
-                echo "tokamak_session_helper=$(grep -oE '/[^[:space:]]*plasma-dbus-run-session-if-needed' /opt/tokamak/libexec/tokamak-session | head -n 1 || echo none)"
-            fi
-        else
-            echo "opt_tokamak=missing"
-        fi
-        echo "pending_new=$(test -d /opt/tokamak.new && echo yes || echo no)"
-        echo "pending_old=$(test -d /opt/tokamak.old && echo yes || echo no)"
-        if [[ -f /usr/share/wayland-sessions/tokamak.desktop ]]; then
-            echo "desktop_entry=present ($(grep '^Exec=' /usr/share/wayland-sessions/tokamak.desktop | head -n1))"
-        else
-            echo "desktop_entry=missing"
-        fi
-        echo "shadow_shell_override=$(test -d "$USER_DATA_DIR/plasma/shells/org.kde.plasma.desktop" && echo YES_WARNING || echo no)"
-        if [[ "${TOKAMAK:-0}" == "1" ]]; then
-            for proc in kwin_wayland plasmashell; do
-                pid="$(pidof "$proc" 2>/dev/null | awk '{print $1}' || true)"
-                [[ -n "$pid" ]] && echo "running_${proc}=$(readlink "/proc/$pid/exe" 2>/dev/null || echo unknown)"
-            done
-        fi
-        echo '```'
-        echo ""
+    e_machine = struct.unpack_from("<H", data, 18)[0]
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    if e_shoff == 0 or e_shentsize < 64:
+        return result
 
-        echo "### Tools"
-        echo '```text'
-        for t in bash python3 curl sha256sum udisksctl ldd nm systemd-run loginctl runuser qdbus6 qdbus-qt6 notify-send restorecon sudo pkexec kreadconfig6; do
-            command -v "$t" >/dev/null 2>&1 && echo "$t=ok" || echo "$t=MISSING"
-        done
-        echo '```'
-        echo ""
+    if e_shnum == 0 and e_shoff + 64 <= len(data):
+        e_shnum = struct.unpack_from("<Q", data, e_shoff + 32)[0]
 
-        echo "### Relevant Config (safe keys only)"
-        echo '```text'
-        if command -v kreadconfig6 >/dev/null 2>&1; then
-            echo "widgetStyle=$(kreadconfig6 --file kdeglobals --group KDE --key widgetStyle)"
-            echo "unionStyle=$(kreadconfig6 --file kdeglobals --group KDE --key unionStyle)"
-            echo "ColorScheme=$(kreadconfig6 --file kdeglobals --group General --key ColorScheme)"
-            echo "accentColorFromWallpaper=$(kreadconfig6 --file kdeglobals --group General --key accentColorFromWallpaper)"
-            echo "Icons.Theme=$(kreadconfig6 --file kdeglobals --group Icons --key Theme)"
-            echo "plasmarc.Theme=$(kreadconfig6 --file plasmarc --group Theme --key name)"
-            echo "kdecoration2.library=$(kreadconfig6 --file kwinrc --group org.kde.kdecoration2 --key library)"
-            echo "Plugins.morphEnabled=$(kreadconfig6 --file kwinrc --group Plugins --key morphEnabled)"
-            echo "ScreenEdges.RemainActiveOnFullscreen=$(kreadconfig6 --file kwinrc --group ScreenEdges --key RemainActiveOnFullscreen)"
-            echo "TabBox.LayoutName=$(kreadconfig6 --file kwinrc --group TabBox --key LayoutName)"
-        else
-            echo "kreadconfig6=missing"
-        fi
-        command -v systemctl >/dev/null 2>&1 && echo "update_timer=$(systemctl --user is-enabled "${TIMER_NAME}.timer" 2>/dev/null || echo disabled)"
-        echo '```'
-        echo ""
-
-        echo "### Link Check"
-        echo '```text'
-        if [[ -d /opt/tokamak ]] && command -v ldd >/dev/null 2>&1; then
-            check_links /opt/tokamak /opt/tokamak/lib 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' || true
-        else
-            echo "skipped (missing /opt/tokamak or ldd)"
-        fi
-        echo '```'
-        echo ""
-
-        echo "### Recent Logs"
-        echo '```text'
-        if [[ -r /var/log/tokamak-session-swap.log ]]; then
-            echo "--- /var/log/tokamak-session-swap.log (tail 30) ---"
-            tail -n 30 /var/log/tokamak-session-swap.log
-        else
-            echo "--- /var/log/tokamak-session-swap.log: not present ---"
-        fi
-        if command -v journalctl >/dev/null 2>&1; then
-            echo "--- tokamak-update-check.service (tail 15) ---"
-            journalctl --user -u "${TIMER_NAME}.service" -n 15 --no-pager 2>/dev/null || echo "(unavailable)"
-        fi
-        echo '```'
-    } | redact
-    exit 0
-fi
-
-# --- Check mode (read-only) ---------------------------------------------------
-if [[ "$MODE" == "check" ]]; then
-    fetch_remote_meta
-    LOCAL_VERSION="$(read_state version)"
-    LOCAL_BUILT="$(read_state built)"
-    LOCAL_SHA256="$(read_state sha256)"
-
-    log "Latest upstream build: $REMOTE_VERSION (built $REMOTE_BUILT, ${REMOTE_FIXES} fixes, ~${REMOTE_RAW_MB} MB .raw)"
-    log "Latest .raw SHA-256:   $REMOTE_SHA256"
-
-    if [[ ! -d /opt/tokamak ]]; then
-        log "Status: Tokamak is not installed yet."
-        exit 0
-    fi
-
-    if [[ -n "$LOCAL_SHA256" && "$LOCAL_SHA256" == "$REMOTE_SHA256" ]]; then
-        ok "Up to date (installed $LOCAL_VERSION, built $LOCAL_BUILT)."
-        exit 0
-    fi
-
-    if [[ -n "$LOCAL_SHA256" ]]; then
-        warn "Tokamak update available: $REMOTE_VERSION (built $REMOTE_BUILT, ${REMOTE_FIXES} fixes, ~${REMOTE_RAW_MB} MB). Previously: $LOCAL_VERSION ($LOCAL_BUILT)."
-    else
-        warn "Tokamak build $REMOTE_VERSION is available (~${REMOTE_RAW_MB} MB, built $REMOTE_BUILT, ${REMOTE_FIXES} fixes). Installed copy has no recorded checksum yet."
-    fi
-    log "To update: install.sh --update"
-
-    if [[ "$NOTIFY" -eq 1 ]] && command -v notify-send >/dev/null 2>&1; then
-        mkdir -p "$CACHE_DIR"
-        NOTIFIED_FILE="$CACHE_DIR/last-notified-sha256"
-        LAST_NOTIFIED=""
-        [[ -f "$NOTIFIED_FILE" ]] && LAST_NOTIFIED="$(cat "$NOTIFIED_FILE" 2>/dev/null || true)"
-        if [[ "$LAST_NOTIFIED" != "$REMOTE_SHA256" ]]; then
-            notify-send -a "Tokamak Session" -i system-software-update \
-                "Tokamak update available ($REMOTE_VERSION)" \
-                "Built ${REMOTE_BUILT} · ${REMOTE_FIXES} fixes · ~${REMOTE_RAW_MB} MB\nRun: ${DATA_DIR}/install.sh --update" || true
-            printf '%s\n' "$REMOTE_SHA256" > "$NOTIFIED_FILE"
-        fi
-    fi
-    exit 0
-fi
-
-# --- Update mode (download standalone tokamak_<version>.raw) ------------------
-META_VERSION=""
-META_BUILT=""
-META_FIXES=""
-META_SHA256=""
-META_SOURCE="local"
-
-if [[ "$MODE" == "update" ]]; then
-    for cmd in curl sha256sum; do
-        command -v "$cmd" >/dev/null 2>&1 || die "Required command not found: $cmd"
-    done
-    fetch_remote_meta
-
-    META_VERSION="$REMOTE_VERSION"
-    META_BUILT="$REMOTE_BUILT"
-    META_FIXES="$REMOTE_FIXES"
-    META_SHA256="$REMOTE_SHA256"
-    META_SOURCE="raw"
-
-    LOCAL_SHA256="$(read_state sha256)"
-    log "Latest upstream build: $REMOTE_VERSION (built $REMOTE_BUILT, ${REMOTE_FIXES} fixes, ~${REMOTE_RAW_MB} MB .raw)"
-
-    if [[ "$FORCE" -ne 1 && "$DRY_RUN" -ne 1 && -n "$LOCAL_SHA256" && "$LOCAL_SHA256" == "$REMOTE_SHA256" ]]; then
-        ok "Already up to date ($REMOTE_VERSION, built $REMOTE_BUILT). Use --force to reinstall."
-        exit 0
-    fi
-
-    mkdir -p "$CACHE_DIR"
-    CACHED_RAW="$CACHE_DIR/tokamak_${REMOTE_VERSION}.raw"
-    PART_RAW="${CACHED_RAW}.part"
-
-    NEED_DL=1
-    if [[ -f "$CACHED_RAW" ]]; then
-        log "Found cached $CACHED_RAW; verifying SHA-256..."
-        CUR_SHA="$(sha256sum "$CACHED_RAW" | awk '{print $1}')"
-        if [[ "$CUR_SHA" == "$REMOTE_SHA256" ]]; then
-            ok "Cached .raw matches expected SHA-256; skipping download."
-            NEED_DL=0
-        else
-            warn "Cached .raw checksum mismatch; re-downloading."
-            rm -f "$CACHED_RAW"
-        fi
-    fi
-
-    if [[ "$NEED_DL" -eq 1 ]]; then
-        find "$CACHE_DIR" -maxdepth 1 -type f -name 'tokamak_*.raw' ! -name "tokamak_${REMOTE_VERSION}.raw" -delete 2>/dev/null || true
-        log "Downloading tokamak_${REMOTE_VERSION}.raw (~${REMOTE_RAW_MB} MB)..."
-        curl -fL --progress-bar -o "$PART_RAW" "$REMOTE_RAW_URL" || { rm -f "$PART_RAW"; die "Download failed: $REMOTE_RAW_URL"; }
-        log "Verifying SHA-256..."
-        DL_SHA="$(sha256sum "$PART_RAW" | awk '{print $1}')"
-        if [[ "$DL_SHA" != "$REMOTE_SHA256" ]]; then
-            rm -f "$PART_RAW"
-            die "SHA-256 mismatch! Expected $REMOTE_SHA256, got $DL_SHA"
-        fi
-        mv -f "$PART_RAW" "$CACHED_RAW"
-        ok "Verified tokamak_${REMOTE_VERSION}.raw."
-    fi
-
-    INPUT_PATH="$CACHED_RAW"
-fi
-
-# --- Locate and mount image ---------------------------------------------------
-for cmd in python3 udisksctl ldd readlink; do
-    command -v "$cmd" >/dev/null 2>&1 || die "Required command not found: $cmd"
-done
-
-if [[ -z "$INPUT_PATH" ]]; then
-    shopt -s nullglob
-    matches=("$HOME"/Downloads/tokamak*.raw "$HOME"/Downloads/tokamak*.iso)
-    shopt -u nullglob
-    [[ ${#matches[@]} -eq 0 ]] && die "No Tokamak .raw or .iso found in ~/Downloads/. Run with --update or pass a path."
-    [[ ${#matches[@]} -gt 1 ]] && die "Multiple Tokamak files found in ~/Downloads. Please pass one path explicitly."
-    INPUT_PATH="${matches[0]}"
-fi
-
-[[ -f "$INPUT_PATH" ]] || die "File not found: $INPUT_PATH"
-INPUT_PATH="$(readlink -f "$INPUT_PATH")"
-
-IMG_TYPE="$(python3 - "$INPUT_PATH" <<'PY'
-import sys
-with open(sys.argv[1], "rb") as f:
-    f.seek(512)
-    gpt = f.read(8)
-    f.seek(1024)
-    erofs = f.read(4)
-if gpt == b"EFI PART":
-    print("iso")
-elif erofs == b"\xe2\xe1\xf5\xe0":
-    print("raw")
-else:
-    sys.exit("Unrecognized image format (expected GPT ISO or EROFS tokamak.raw)")
-PY
-)" || die "Failed to identify image type for $INPUT_PATH"
-
-loop_attach() {
-    local file="$1" offset="$2" size="$3" out dev
-    if [[ -n "$offset" && -n "$size" ]]; then
-        out="$(LC_ALL=C udisksctl loop-setup -r -o "$offset" -s "$size" --no-partition-scan -f "$file")"
-    else
-        out="$(LC_ALL=C udisksctl loop-setup -r --no-partition-scan -f "$file")"
-    fi
-    dev="$(printf '%s\n' "$out" | sed -n 's/.* as \(\/dev\/loop[0-9]\+\).*/\1/p')"
-    [[ -n "$dev" ]] || die "Failed to parse loop device from udisksctl output: $out"
-    printf '%s' "$dev"
-}
-
-loop_mount() {
-    local dev="$1" out mnt
-    out="$(LC_ALL=C udisksctl mount -t erofs -o ro -b "$dev")"
-    mnt="$(printf '%s\n' "$out" | sed -n 's/.* at \(.*\)$/\1/p')"
-    [[ -n "$mnt" && -d "$mnt" ]] || die "Failed to parse mount point from udisksctl output: $out"
-    printf '%s' "$mnt"
-}
-
-if [[ "$IMG_TYPE" == "iso" ]]; then
-    log "Using ISO: $INPUT_PATH"
-    log "Reading GPT partition table..."
-    PART_INFO="$(python3 - "$INPUT_PATH" <<'PY'
-import struct, sys
-
-sector = 512
-with open(sys.argv[1], "rb") as f:
-    f.seek(sector)
-    hdr = f.read(92)
-    if len(hdr) < 92 or hdr[:8] != b"EFI PART":
-        sys.exit("Not a valid GPT image (missing EFI PART header)")
-    part_lba = struct.unpack_from("<Q", hdr, 72)[0]
-    num_entries = struct.unpack_from("<I", hdr, 80)[0]
-    entry_size = struct.unpack_from("<I", hdr, 84)[0]
-    f.seek(part_lba * sector)
-    for _ in range(num_entries):
-        entry = f.read(entry_size)
-        if len(entry) < 128:
+    sections = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        if off + 64 > len(data):
             break
-        if entry[:16] == b"\x00" * 16:
+        sh_type = struct.unpack_from("<I", data, off + 4)[0]
+        sh_offset, sh_size = struct.unpack_from("<QQ", data, off + 24)
+        sh_link = struct.unpack_from("<I", data, off + 40)[0]
+        sections.append((sh_type, sh_offset, sh_size, sh_link))
+
+    def read_cstr(strtab: bytes, offset: int) -> str:
+        if offset < 0 or offset >= len(strtab):
+            return ""
+        end = strtab.find(b"\x00", offset)
+        if end == -1:
+            end = len(strtab)
+        return strtab[offset:end].decode("utf-8", "replace")
+
+    result["valid"] = True
+    result["machine"] = e_machine
+
+    for sh_type, sh_offset, sh_size, sh_link in sections:
+        if sh_link >= len(sections):
             continue
-        first_lba, last_lba = struct.unpack_from("<QQ", entry, 32)
-        name = entry[56:128].decode("utf-16le").rstrip("\x00")
-        print(f"{name}\t{first_lba * sector}\t{(last_lba - first_lba + 1) * sector}")
-PY
-)" || die "Failed to parse GPT partitions inside ISO."
+        _, str_off, str_sz, _ = sections[sh_link]
+        if str_off + str_sz > len(data) or sh_offset + sh_size > len(data):
+            continue
+        strtab = data[str_off:str_off + str_sz]
 
-    BASE_OFFSET="" BASE_SIZE=""
-    EXT_OFFSET="" EXT_SIZE=""
-    while IFS=$'\t' read -r pname poff psize; do
-        case "$pname" in
-            *KDELinuxLiveExt*) EXT_OFFSET="$poff"; EXT_SIZE="$psize" ;;
-            *KDELinuxLive*)    BASE_OFFSET="$poff"; BASE_SIZE="$psize" ;;
-        esac
-    done <<< "$PART_INFO"
+        if sh_type == 6:  # SHT_DYNAMIC
+            pos = sh_offset
+            end = sh_offset + sh_size
+            while pos + 16 <= end:
+                d_tag, d_val = struct.unpack_from("<qQ", data, pos)
+                if d_tag == 0:
+                    break
+                if d_tag == 1:  # DT_NEEDED
+                    name = read_cstr(strtab, d_val)
+                    if name:
+                        result["needed"].append(name)
+                pos += 16
 
-    [[ -n "$BASE_OFFSET" && -n "$BASE_SIZE" ]] || die "Could not locate KDELinuxLive partition inside ISO."
-    [[ -n "$EXT_OFFSET" && -n "$EXT_SIZE" ]]   || die "Could not locate KDELinuxLiveExt partition inside ISO."
+        elif sh_type == 0x6FFFFFFD:  # SHT_GNU_verdef
+            pos = sh_offset
+            end = sh_offset + sh_size
+            while pos + 20 <= end:
+                _ver, _flags, _ndx, vd_cnt, _hash, vd_aux, vd_next = struct.unpack_from("<HHHHIII", data, pos)
+                if vd_cnt > 0 and pos + vd_aux + 8 <= end:
+                    vda_name = struct.unpack_from("<I", data, pos + vd_aux)[0]
+                    name = read_cstr(strtab, vda_name)
+                    if name:
+                        result["verdef"].add(name)
+                if vd_next == 0:
+                    break
+                pos += vd_next
 
-    log "Mounting ISO partitions read-only..."
-    BASE_LOOP="$(loop_attach "$INPUT_PATH" "$BASE_OFFSET" "$BASE_SIZE")"
-    BASE_MNT="$(loop_mount "$BASE_LOOP")"
-    EXT_LOOP="$(loop_attach "$INPUT_PATH" "$EXT_OFFSET" "$EXT_SIZE")"
-    EXT_MNT="$(loop_mount "$EXT_LOOP")"
+        elif sh_type == 0x6FFFFFFE:  # SHT_GNU_verneed
+            pos = sh_offset
+            end = sh_offset + sh_size
+            while pos + 16 <= end:
+                _ver, vn_cnt, vn_file, vn_aux, vn_next = struct.unpack_from("<HHIII", data, pos)
+                fname = read_cstr(strtab, vn_file)
+                aux_pos = pos + vn_aux
+                for _ in range(vn_cnt):
+                    if aux_pos + 16 > end:
+                        break
+                    _h, _fl, _oth, vna_name, vna_next = struct.unpack_from("<IHHII", data, aux_pos)
+                    vname = read_cstr(strtab, vna_name)
+                    if vname:
+                        result["verneed"].setdefault(fname, set()).add(vname)
+                    if vna_next == 0:
+                        break
+                    aux_pos += vna_next
+                if vn_next == 0:
+                    break
+                pos += vn_next
 
-    RAW_FILE="$EXT_MNT/usr/share/tokamak/tokamak.raw"
-    [[ -f "$RAW_FILE" ]] || die "tokamak.raw not found inside KDELinuxLiveExt ($RAW_FILE)"
-    RAW_LOOP="$(loop_attach "$RAW_FILE" "" "")"
-    RAW_MNT="$(loop_mount "$RAW_LOOP")"
-    [[ -z "$META_SOURCE" || "$META_SOURCE" == "local" ]] && META_SOURCE="iso"
-else
-    log "Using standalone Tokamak image: $INPUT_PATH"
-    log "Mounting EROFS image read-only..."
-    RAW_LOOP="$(loop_attach "$INPUT_PATH" "" "")"
-    RAW_MNT="$(loop_mount "$RAW_LOOP")"
-    [[ -z "$META_SHA256" ]] && META_SHA256="$(sha256sum "$INPUT_PATH" | awk '{print $1}')"
-    [[ "$META_SOURCE" == "local" ]] && META_SOURCE="raw"
-fi
+    return result
 
-TK_SRC="$RAW_MNT/opt/tokamak"
-DESKTOP_SRC="$RAW_MNT/usr/share/wayland-sessions/tokamak.desktop"
-[[ -d "$TK_SRC" ]]      || die "Missing $TK_SRC inside tokamak.raw"
-[[ -f "$DESKTOP_SRC" ]] || die "Missing $DESKTOP_SRC inside tokamak.raw"
 
-if [[ -d "$TK_SRC/share/union/styles/tokamak" ]]; then
-    log "Tokamak visual style: included in this build."
-else
-    warn "Tokamak visual style (share/union/styles/tokamak) was NOT found in this build."
-fi
+def extract_qt_priv_abi(verdef: set[str]) -> str:
+    for v in sorted(verdef):
+        if v.startswith("Qt_") and v.endswith("_PRIVATE_API"):
+            return v
+    return ""
 
-# --- Qt version and isolated shim checks --------------------------------------
-HOST_LIBDIR="$(detect_host_libdir)"
-if [[ -n "$BASE_MNT" ]]; then
-    PKG_QT="$(qt_ver "$BASE_MNT/usr/lib")"
-    [[ -z "$PKG_QT" ]] && PKG_QT="$(qt_ver "$BASE_MNT/usr/lib/x86_64-linux-gnu")"
-    [[ -z "$PKG_QT" ]] && PKG_QT="$(qt_ver "$BASE_MNT/usr/lib64")"
-else
-    PKG_QT="$(qt_ver "$TK_SRC/lib")"
-fi
-HOST_QT="$(qt_ver "$HOST_LIBDIR")"
-log "Qt version — Tokamak: ${PKG_QT:-unknown}, Host: ${HOST_QT:-unknown} ($HOST_LIBDIR)"
 
-if [[ -n "$PKG_QT" && -n "$HOST_QT" && "$PKG_QT" != "$HOST_QT" ]]; then
-    warn "Qt version mismatch (Tokamak uses $PKG_QT, host uses $HOST_QT)."
-    warn "Tokamak binaries in /opt/tokamak are built against Qt $PKG_QT and may fail to launch."
-    if [[ "$FORCE" -ne 1 && "$DRY_RUN" -ne 1 ]]; then
-        if [[ -t 0 ]]; then
-            read -r -p "Continue anyway? [y/N] " ans
-            [[ "$ans" =~ ^[Yy]$ ]] || die "Aborted due to Qt mismatch. Re-run with --force to override."
-        else
-            die "Qt mismatch in non-interactive mode. Re-run with --force to override."
-        fi
-    fi
-fi
+def max_prefixed_ver(versions: set[str], prefix: str) -> str:
+    best_t: tuple[int, ...] = ()
+    best_s = ""
+    for v in versions:
+        if v.startswith(prefix):
+            tail = v[len(prefix):]
+            t = parse_ver_tuple(tail)
+            if t and t > best_t:
+                best_t = t
+                best_s = tail
+    return best_s
 
-# Isolated shim check: never overwrite a copy already bundled inside $TK_SRC/lib/.
-# Picks from the ISO base image when available, or preserves an existing shim in /opt/tokamak/lib/.
-declare -a SHIM_SRCS=()
-declare -a SHIM_NAMES=()
-declare -a SHIM_SONAMES=()
 
-check_shim() {
-    local soname="$1" consumer="$2" glob_pat="$3"
-    [[ -e "$TK_SRC/lib/$soname" ]] && {
-        log "Build already bundles $soname inside /opt/tokamak/lib/; skipping shim."
-        return 0
+def qt_ver_in_dir(libdir: str | Path) -> str:
+    matches = sorted(glob.glob(os.path.join(str(libdir), "libQt6Core.so.6.*.*")))
+    if not matches:
+        return ""
+    return os.path.basename(matches[0]).removeprefix("libQt6Core.so.")
+
+
+def is_core_system_lib(soname: str) -> bool:
+    return any(soname.startswith(p) for p in CORE_SYSTEM_LIB_PREFIXES)
+
+
+def resolve_lib_in_root(root: str | Path, soname: str, subdirs: tuple[str, ...] = ()) -> str:
+    """Resolve soname strictly inside root (never escapes to host via absolute symlinks)."""
+    root_real = os.path.realpath(str(root))
+    root_prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    search_dirs = subdirs if subdirs else ("",)
+    for sub in search_dirs:
+        cand = os.path.join(root_real, sub.lstrip("/"), soname) if sub else os.path.join(root_real, soname)
+        cur = cand
+        seen = set()
+        valid = True
+        while os.path.islink(cur):
+            if cur in seen:
+                valid = False
+                break
+            seen.add(cur)
+            target = os.readlink(cur)
+            if os.path.isabs(target):
+                norm_t = os.path.normpath(target)
+                if norm_t == root_real or norm_t.startswith(root_prefix):
+                    cur = norm_t
+                elif subdirs:
+                    cur = os.path.normpath(os.path.join(root_real, target.lstrip("/")))
+                else:
+                    valid = False
+                    break
+            else:
+                cur = os.path.normpath(os.path.join(os.path.dirname(cur), target))
+            if cur != root_real and not cur.startswith(root_prefix):
+                valid = False
+                break
+        if valid and os.path.isfile(cur):
+            real = os.path.realpath(cur)
+            if real == root_real or real.startswith(root_prefix):
+                return real
+    return ""
+
+
+# --- Host environment discovery -----------------------------------------------
+
+def parse_os_release() -> dict[str, str]:
+    info: dict[str, str] = {}
+    p = Path("/etc/os-release")
+    if not p.is_file():
+        return info
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            info[k.strip()] = v.strip().strip('"')
+    return info
+
+
+def detect_erofs_status() -> str:
+    try:
+        fs = Path("/proc/filesystems").read_text(encoding="utf-8", errors="replace")
+        if re.search(r"\berofs\b", fs):
+            return "loaded"
+    except OSError:
+        pass
+    if shutil.which("modinfo") and run_cmd(["modinfo", "erofs"]).returncode == 0:
+        return "module-available"
+    return "missing"
+
+
+def detect_readonly_usr() -> bool:
+    for p in (Path("/usr/share/wayland-sessions"), Path("/usr/share"), Path("/usr")):
+        if p.exists():
+            try:
+                if os.statvfs(str(p)).f_flag & getattr(os, "ST_RDONLY", 1):
+                    return True
+            except OSError:
+                pass
+            break
+    if Path("/run/ostree-booted").exists():
+        return True
+    return False
+
+
+def detect_host_glibc() -> str:
+    try:
+        val = os.confstr("CS_GNU_LIBC_VERSION")
+        if val:
+            m = re.search(r"(\d+\.\d+(?:\.\d+)?)", val)
+            if m:
+                return m.group(1)
+    except (AttributeError, ValueError, OSError):
+        pass
+    if shutil.which("ldd"):
+        out = run_cmd(["ldd", "--version"]).stdout
+        m = re.search(r"(\d+\.\d+(?:\.\d+)?)", out.splitlines()[0] if out else "")
+        if m:
+            return m.group(1)
+    return ""
+
+
+def candidate_host_libdirs() -> list[str]:
+    arch = platform.machine()
+    dirs = ["/usr/lib", f"/usr/lib/{arch}-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/usr/lib64"]
+    seen = []
+    for d in dirs:
+        if d not in seen and os.path.isdir(d):
+            seen.append(d)
+    return seen
+
+
+def detect_host_libdir() -> str:
+    dirs = candidate_host_libdirs()
+    for d in dirs:
+        if glob.glob(os.path.join(d, "libQt6Core.so.6.*.*")):
+            return d
+    for d in dirs:
+        if os.path.exists(os.path.join(d, "libc.so.6")):
+            return d
+    return "/usr/lib"
+
+
+def find_host_lib(soname: str, primary_libdir: str = "") -> str:
+    dirs = ([primary_libdir] if primary_libdir else []) + candidate_host_libdirs()
+    seen = set()
+    for d in dirs:
+        if not d or d in seen:
+            continue
+        seen.add(d)
+        cand = os.path.join(d, soname)
+        if os.path.exists(cand):
+            return cand
+    return ""
+
+
+def find_host_qt_dir(sub: str, query_key: str, primary_libdir: str) -> str:
+    dirs = [os.path.join(primary_libdir, "qt6", sub)] + [os.path.join(d, "qt6", sub) for d in candidate_host_libdirs()]
+    for d in dirs:
+        if os.path.isdir(d):
+            return d
+    arch = platform.machine()
+    qtpaths_cands = [
+        shutil.which("qtpaths6"),
+        shutil.which("qtpaths-qt6"),
+        "/usr/lib/qt6/bin/qtpaths",
+        "/usr/lib64/qt6/bin/qtpaths",
+        f"/usr/lib/{arch}-linux-gnu/qt6/bin/qtpaths",
+    ]
+    for q in qtpaths_cands:
+        if q and os.access(q, os.X_OK):
+            cp = run_cmd([q, "--query", query_key], env={"LD_LIBRARY_PATH": None})
+            p = cp.stdout.strip()
+            if cp.returncode == 0 and p and os.path.isdir(p):
+                return p
+    return ""
+
+
+def find_plasma_dbus_helper() -> str:
+    arch = platform.machine()
+    cands = [
+        "/usr/lib/plasma-dbus-run-session-if-needed",
+        "/usr/libexec/plasma-dbus-run-session-if-needed",
+        "/usr/lib64/plasma-dbus-run-session-if-needed",
+        "/usr/lib64/libexec/plasma-dbus-run-session-if-needed",
+        f"/usr/lib/{arch}-linux-gnu/libexec/plasma-dbus-run-session-if-needed",
+        "/usr/lib/x86_64-linux-gnu/libexec/plasma-dbus-run-session-if-needed",
+        shutil.which("plasma-dbus-run-session-if-needed"),
+    ]
+    for c in cands:
+        if c and os.access(c, os.X_OK):
+            return c
+    return ""
+
+
+def find_qdbus() -> str:
+    arch = platform.machine()
+    cands = [
+        "/usr/lib/qt6/bin/qdbus",
+        "/usr/lib64/qt6/bin/qdbus",
+        f"/usr/lib/{arch}-linux-gnu/qt6/bin/qdbus",
+        "/usr/lib/x86_64-linux-gnu/qt6/bin/qdbus",
+        shutil.which("qdbus6"),
+        shutil.which("qdbus-qt6"),
+        shutil.which("qdbus"),
+    ]
+    for c in cands:
+        if c and os.access(c, os.X_OK):
+            return c
+    return ""
+
+
+def detect_pkg_manager() -> str:
+    for pm, exe in (("dnf", "dnf"), ("zypper", "zypper"), ("apt", "apt-get"), ("pacman", "pacman")):
+        if shutil.which(exe):
+            return pm
+    return ""
+
+
+def detect_selinux() -> str:
+    if shutil.which("getenforce"):
+        cp = run_cmd(["getenforce"])
+        if cp.returncode == 0 and cp.stdout.strip():
+            return cp.stdout.strip()
+    return "unavailable"
+
+
+def detect_host() -> dict:
+    libdir = detect_host_libdir()
+    qt_core = os.path.join(libdir, "libQt6Core.so.6")
+    qt_priv = extract_qt_priv_abi(read_elf_abi(qt_core)["verdef"]) if os.path.exists(qt_core) else ""
+    stdcxx = find_host_lib("libstdc++.so.6", libdir)
+    glibcxx = max_prefixed_ver(read_elf_abi(stdcxx)["verdef"], "GLIBCXX_") if stdcxx else ""
+    return {
+        "arch": platform.machine(),
+        "kernel": platform.release(),
+        "os_release": parse_os_release(),
+        "erofs": detect_erofs_status(),
+        "readonly_usr": detect_readonly_usr(),
+        "selinux": detect_selinux(),
+        "glibc": detect_host_glibc(),
+        "glibcxx": glibcxx,
+        "libdir": libdir,
+        "qt_ver": qt_ver_in_dir(libdir),
+        "qt_priv_abi": qt_priv,
+        "qt_plugins": find_host_qt_dir("plugins", "QT_INSTALL_PLUGINS", libdir),
+        "qt_qml": find_host_qt_dir("qml", "QT_INSTALL_QML", libdir),
+        "plasma_dbus_helper": find_plasma_dbus_helper(),
+        "qdbus_bin": find_qdbus(),
+        "pkg_manager": detect_pkg_manager(),
     }
-    [[ -e "$consumer" ]] || return 0
 
-    local src="" host_lib="" needed=0 undef_syms="" base_match=() host_match=()
-    if [[ -n "$BASE_MNT" ]]; then
-        shopt -s nullglob
-        base_match=("$BASE_MNT"/usr/lib/${glob_pat} "$BASE_MNT"/usr/lib/x86_64-linux-gnu/${glob_pat} "$BASE_MNT"/usr/lib64/${glob_pat})
-        shopt -u nullglob
-        [[ ${#base_match[@]} -gt 0 ]] && src="${base_match[0]}"
-    fi
-    if [[ -z "$src" && -d /opt/tokamak/lib ]]; then
-        shopt -s nullglob
-        host_match=(/opt/tokamak/lib/${glob_pat})
-        shopt -u nullglob
-        [[ ${#host_match[@]} -gt 0 ]] && src="${host_match[0]}"
-    fi
 
-    host_lib="$(find_host_lib "$soname" || true)"
-    if [[ -z "$host_lib" ]]; then
-        needed=1
-    elif command -v nm >/dev/null 2>&1 && [[ -n "$src" && -f "$src" ]]; then
-        # Exact check: undefined consumer symbols that src defines and host_lib lacks
-        undef_syms="$(comm -12 \
-            <(LC_ALL=C nm -D -u "$consumer" 2>/dev/null | awk '{print $NF}' | sort -u) \
-            <(LC_ALL=C nm -D --defined-only "$src" 2>/dev/null | awk '{print $NF}' | sort -u) \
-            | comm -23 - <(LC_ALL=C nm -D --defined-only "$host_lib" 2>/dev/null | awk '{print $NF}' | sort -u) \
-            | head -n 1 || true)"
-        [[ -n "$undef_syms" ]] && needed=1
-    else
-        LC_ALL=C LD_LIBRARY_PATH="$TK_SRC/lib" ldd -r "$consumer" 2>&1 | grep -q 'undefined symbol:' && needed=1 || true
-    fi
+def user_paths() -> dict[str, Path]:
+    home = Path(os.environ.get("HOME", str(Path.home())))
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local/share"))
+    xdg_cache = Path(os.environ.get("XDG_CACHE_HOME") or (home / ".cache"))
+    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+    return {
+        "home": home,
+        "user_data": xdg_data,
+        "cache": xdg_cache / "tokamak-session",
+        "data": xdg_data / "tokamak-session",
+        "systemd_user": xdg_config / "systemd/user",
+    }
 
-    [[ "$needed" -eq 1 ]] || return 0
 
-    if [[ -n "$src" && -f "$src" ]]; then
-        [[ -z "$BASE_MNT" ]] && log "Preserving existing isolated shim ${src##*/} from /opt/tokamak/lib/."
-        SHIM_SRCS+=("$src")
-        SHIM_NAMES+=("${src##*/}")
-        SHIM_SONAMES+=("$soname")
-        log "Will install isolated shim ${src##*/} into /opt/tokamak/lib/ (leaving host libs untouched)."
-    else
-        warn "${consumer##*/} needs a newer $soname, but none was found locally or in a base image. Use the full ISO instead."
-    fi
-}
+# --- State & compatibility manifest helpers -----------------------------------
 
-check_shim "libKGlobalAccelD.so.0" "$TK_SRC/lib/libkwin.so.6" "libKGlobalAccelD.so.*.*"
-check_shim "libKF6ConfigWidgets.so.6" "$TK_SRC/bin/dolphin" "libKF6ConfigWidgets.so.6.*.*"
+def read_state_file(path: Path | None = None) -> dict[str, str]:
+    p = path or STATE_FILE
+    state: dict[str, str] = {}
+    if not p.is_file():
+        return state
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            state[k.strip()] = v.strip()
+    return state
 
-LD_CHECK="$TK_SRC/lib"
-if [[ "${#SHIM_SRCS[@]}" -gt 0 ]]; then
-    TMP_SHIM_DIR="$(mktemp -d)"
-    for i in "${!SHIM_SRCS[@]}"; do
-        ln -sfn "${SHIM_SRCS[$i]}" "$TMP_SHIM_DIR/${SHIM_SONAMES[$i]}"
-    done
-    LD_CHECK="$TK_SRC/lib:$TMP_SHIM_DIR"
-fi
 
-if [[ "$DRY_RUN" -eq 1 ]]; then
-    log "Dry-run mode: checking core binary links (no files will be modified)..."
-    check_links "$TK_SRC" "$LD_CHECK" || warn "Some link warnings occurred (check output above)."
-    log "Dry run complete."
-    exit 0
-fi
+def write_state_file(target_dir: Path, meta: dict[str, str]) -> None:
+    p = target_dir / ".tokamak-session-state"
+    lines = [
+        f"version={meta.get('version', '')}",
+        f"built={meta.get('built', '')}",
+        f"fixes_in={meta.get('fixes_in', '')}",
+        f"sha256={meta.get('sha256', '')}",
+        f"source={meta.get('source', '')}",
+    ]
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(p, 0o644)
 
-log "Verifying core binary links..."
-check_links "$TK_SRC" "$LD_CHECK" || warn "Some link warnings occurred (check output above)."
 
-# --- Code generators for install / swap scripts -------------------------------
-emit_state_cmds() {
-    local target_dir="$1"
-    printf 'cat > %s/.tokamak-session-state <<'\''STATEEOF'\''\n' "$(sh_quote "$target_dir")"
-    printf 'version=%s\nbuilt=%s\nfixes_in=%s\nsha256=%s\nsource=%s\n' \
-        "$META_VERSION" "$META_BUILT" "$META_FIXES" "$META_SHA256" "$META_SOURCE"
-    printf 'STATEEOF\nchmod 644 %s/.tokamak-session-state\n' "$(sh_quote "$target_dir")"
-}
+def read_compat_manifest(path: Path | None = None) -> dict:
+    p = path or COMPAT_FILE
+    if not p.is_file():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
 
-# Detect host helper paths so tokamak-session works outside Arch (/usr/lib vs /usr/libexec, qdbus vs qdbus-qt6)
-HOST_DBUS_HELPER="$(find_plasma_dbus_helper || true)"
-if [[ -z "$HOST_DBUS_HELPER" ]]; then
-    warn "plasma-dbus-run-session-if-needed not found on host; Tokamak login needs plasma-workspace."
-elif [[ "$HOST_DBUS_HELPER" != "/usr/lib/plasma-dbus-run-session-if-needed" ]]; then
-    log "Will patch tokamak-session to use $HOST_DBUS_HELPER."
-fi
-HOST_QDBUS="$(find_qdbus || true)"
-if [[ -n "$HOST_QDBUS" && "$HOST_QDBUS" != "/usr/lib/qt6/bin/qdbus" ]]; then
-    log "Will patch plasma-restoresession.service to use $HOST_QDBUS."
-fi
 
-emit_stage_new_cmds() {
-    local i
-    printf 'rm -rf /opt/tokamak.new /opt/tokamak.old\n'
-    printf 'cp -a %s /opt/tokamak.new\n' "$(sh_quote "$TK_SRC")"
-    printf 'chown -R root:root /opt/tokamak.new\n'
-    printf 'chmod 755 /opt/tokamak.new/libexec/tokamak-session\n'
-    if [[ -n "$HOST_DBUS_HELPER" && "$HOST_DBUS_HELPER" != "/usr/lib/plasma-dbus-run-session-if-needed" ]]; then
-        printf 'python3 -c %s /opt/tokamak.new/libexec/tokamak-session /usr/lib/plasma-dbus-run-session-if-needed %s\n' \
-            "$(sh_quote 'import sys; p,a,b=sys.argv[1:4]; s=open(p).read(); open(p,"w").write(s.replace(a,b))')" \
-            "$(sh_quote "$HOST_DBUS_HELPER")"
-    fi
-    if [[ -n "$HOST_QDBUS" && "$HOST_QDBUS" != "/usr/lib/qt6/bin/qdbus" ]]; then
-        printf 'if [ -f /opt/tokamak.new/lib/systemd/user/plasma-restoresession.service ]; then python3 -c %s /opt/tokamak.new/lib/systemd/user/plasma-restoresession.service /usr/lib/qt6/bin/qdbus %s; fi\n' \
-            "$(sh_quote 'import sys; p,a,b=sys.argv[1:4]; s=open(p).read(); open(p,"w").write(s.replace(a,b))')" \
-            "$(sh_quote "$HOST_QDBUS")"
-    fi
-    for i in "${!SHIM_SRCS[@]}"; do
-        printf 'install -Dm755 %s /opt/tokamak.new/lib/%s\n' \
-            "$(sh_quote "${SHIM_SRCS[$i]}")" "$(sh_quote "${SHIM_NAMES[$i]}")"
-        printf 'ln -sfn %s /opt/tokamak.new/lib/%s\n' \
-            "$(sh_quote "${SHIM_NAMES[$i]}")" "$(sh_quote "${SHIM_SONAMES[$i]}")"
-    done
-    emit_state_cmds "/opt/tokamak.new"
-}
+def write_compat_manifest(target_dir: Path, data: dict) -> None:
+    p = target_dir / ".tokamak-compat.json"
+    p.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(p, 0o644)
 
-emit_selinux_relabel_cmds() {
-    cat <<'SELINUXEOF'
-if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null || echo Disabled)" != "Disabled" ] \
-   && command -v restorecon >/dev/null 2>&1; then
-    restorecon -RF /opt/tokamak /usr/share/wayland-sessions/tokamak.desktop >/dev/null 2>&1 || true
-fi
-SELINUXEOF
-}
 
-emit_user_assets_cmds() {
-    local src_root="$1" target_data="$2" target_home="$3"
-    printf 'set -eu\n'
-    printf 'SRC_ROOT=%s\n' "$(sh_quote "$src_root")"
-    printf 'TARGET_DATA=%s\n' "$(sh_quote "$target_data")"
-    printf 'TARGET_HOME=%s\n' "$(sh_quote "$target_home")"
-    cat <<'ASSETBODY'
-mkdir -p "$TARGET_DATA/icons" \
-         "$TARGET_DATA/color-schemes" \
-         "$TARGET_DATA/plasma/desktoptheme" \
-         "$TARGET_DATA/plasma/look-and-feel" \
-         "$TARGET_DATA/union/styles"
+# --- Linker analysis & distro package hints -----------------------------------
 
-copy_dir() {
-    src="$1"
-    dst="$2"
-    [ -d "$src" ] || return 0
-    rm -rf "$dst"
-    cp -a "$src" "$dst"
-    chmod -R u+w "$dst"
-}
+def collect_link_targets(prefix: Path, *, qt_plugins_dir: str = "") -> tuple[list[Path], set[str]]:
+    targets: list[Path] = []
+    critical: set[str] = set()
+    for rel in CRITICAL_REL_TARGETS:
+        p = prefix / rel
+        if p.exists():
+            targets.append(p)
+            critical.add(str(p))
+    for rel in EXTRA_REL_TARGETS:
+        p = prefix / rel
+        if p.exists():
+            targets.append(p)
+    for p in sorted((prefix / "lib/plugins/union").glob("*.so")):
+        if p not in targets:
+            targets.append(p)
 
-copy_dir "$SRC_ROOT/share/icons/tokamak" "$TARGET_DATA/icons/tokamak"
-if [ -d "$TARGET_DATA/icons/tokamak" ]; then
-    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f "$TARGET_DATA/icons/tokamak" >/dev/null 2>&1 || true
-fi
-copy_dir "$SRC_ROOT/share/plasma/desktoptheme/union" "$TARGET_DATA/plasma/desktoptheme/union"
+    # Check active Qt runtime plugins (isolated /opt/tokamak/lib/qt6/plugins or host qt6 plugins)
+    if qt_plugins_dir:
+        qroot = Path(qt_plugins_dir)
+        for rel, is_crit in (
+            ("platforms/libqwayland.so", True),
+            ("iconengines/libqsvgicon.so", False),
+            ("imageformats/libqjpeg.so", False),
+            ("sqldrivers/libqsqlite.so", False),
+            ("tls/libqopensslbackend.so", False),
+        ):
+            p = qroot / rel
+            if p.exists():
+                targets.append(p)
+                if is_crit:
+                    critical.add(str(p))
+    return targets, critical
 
-for f in "$SRC_ROOT"/share/color-schemes/Tokamak*.colors; do
-    [ -f "$f" ] || continue
-    cp -a "$f" "$TARGET_DATA/color-schemes/"
-    chmod u+w "$TARGET_DATA/color-schemes/$(basename "$f")"
-done
-for d in "$SRC_ROOT"/share/plasma/look-and-feel/org.kde.tokamak*.desktop; do
-    copy_dir "$d" "$TARGET_DATA/plasma/look-and-feel/$(basename "$d")"
-done
-for d in "$SRC_ROOT"/share/union/styles/tokamak*; do
-    copy_dir "$d" "$TARGET_DATA/union/styles/$(basename "$d")"
-done
-HOME="$TARGET_HOME"
-export HOME
-command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
-ASSETBODY
-}
 
-# --- Live Tokamak session: stage & atomic swap on logout ----------------------
-if [[ "${TOKAMAK:-0}" == "1" ]]; then
-    warn "You are currently logged into the Tokamak session."
-    if [[ -z "$STAGE_MODE" ]]; then
-        if [[ -t 0 ]]; then
-            printf '\nHow would you like to apply this update safely?\n'
-            printf '  1) Stage now, log out immediately, and swap automatically (returns to login screen)\n'
-            printf '  2) Stage now and swap automatically the next time you log out\n'
-            printf '  3) Cancel (keep any downloaded file in cache)\n'
-            read -r -p "Choose [1/2/3]: " choice
-            case "$choice" in
-                1) STAGE_MODE="logout" ;;
-                2) STAGE_MODE="on-logout" ;;
-                *) log "Cancelled. Log out to 'Plasma (Wayland)' and re-run install.sh when ready."; exit 0 ;;
-            esac
-        else
-            warn "Refusing to overwrite /opt/tokamak inside a live Tokamak session."
-            warn "Log out to 'Plasma (Wayland)', or re-run with --stage-logout / --stage-on-logout."
-            exit 1
-        fi
-    fi
+def parse_ldd_output(text: str, tk_prefixes: tuple[str, ...]) -> dict:
+    """Classify ldd -r output into missing libs, version mismatches, and undefined symbols."""
+    not_found: list[str] = []
+    ver_mismatch_lines: list[str] = []
+    ver_mismatch_host_libs: list[str] = []
+    undef_lines: list[str] = []
+    undef_host_libs: list[str] = []
+    undef_internal_syms: list[tuple[str, str]] = []  # (symbol, internal_consumer_path)
 
-    command -v systemd-run >/dev/null 2>&1 || die "systemd-run is required for staged logout updates."
-    command -v loginctl >/dev/null 2>&1 || die "loginctl is required for staged logout updates."
+    def is_internal(path_str: str) -> bool:
+        return any(path_str.startswith(pref) for pref in tk_prefixes if pref)
 
-    SESSION_ID="${XDG_SESSION_ID:-}"
-    if [[ -z "$SESSION_ID" ]]; then
-        SESSION_ID="$(LC_ALL=C loginctl list-sessions --no-legend 2>/dev/null \
-            | awk -v u="$(id -un)" '$3==u && $5!="closing" {print $1; exit}' || true)"
-    fi
-    [[ -n "$SESSION_ID" ]] || die "Could not determine your current loginctl session ID."
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m_nf = re.match(r"^(\S+)\s+=>\s+not found$", s)
+        if m_nf:
+            not_found.append(m_nf.group(1))
+            continue
 
-    TARGET_USER="$(id -un)"
-    STAGE_SCRIPT="$(mktemp /tmp/tokamak-stage.XXXXXX.sh)"
-    {
-        printf '#!/bin/sh\nset -eu\n'
-        printf 'systemctl stop tokamak-session-swap.service >/dev/null 2>&1 || true\n'
-        printf 'systemctl reset-failed tokamak-session-swap.service >/dev/null 2>&1 || true\n'
-        printf 'rm -f /run/tokamak-update-assets.sh /run/tokamak-desktop.staged\n'
-        emit_stage_new_cmds
-        printf 'install -Dm644 %s /run/tokamak-desktop.staged\n' "$(sh_quote "$DESKTOP_SRC")"
+        # Example: /opt/tokamak/bin/kwin_wayland: /lib64/libQt6OpenGL.so.6: version `Qt_6_PRIVATE_API' not found (required by /opt/tokamak/lib/libQt6Quick.so.6)
+        m_ver = re.search(r":\s+(\S+):\s+version\s+[`']([^']+)'\s+not found\s+\(required by\s+([^)]+)\)", s)
+        if m_ver:
+            ver_mismatch_lines.append(s)
+            provider, _ver, consumer = m_ver.group(1), m_ver.group(2), m_ver.group(3)
+            for candidate_path in (provider, consumer):
+                if candidate_path.startswith("/") and not is_internal(candidate_path):
+                    ver_mismatch_host_libs.append(os.path.basename(candidate_path))
+            continue
 
-        if [[ "$COPY_USER_ASSETS" -eq 1 ]]; then
-            printf 'cat > /run/tokamak-update-assets.sh <<'\''ASSETEOF'\''\n'
-            emit_user_assets_cmds "/opt/tokamak" "$USER_DATA_DIR" "$HOME"
-            printf 'ASSETEOF\nchmod 755 /run/tokamak-update-assets.sh\n'
-        fi
+        if "undefined symbol:" in s:
+            undef_lines.append(s)
+            m_u = re.search(r"undefined symbol:\s+([^,\s]+).*?\(([^)]+)\)\s*$", s)
+            if m_u:
+                sym, upath = m_u.group(1), m_u.group(2)
+                if upath.startswith("/") and not is_internal(upath):
+                    undef_host_libs.append(os.path.basename(upath))
+                elif upath.startswith("/") and is_internal(upath):
+                    undef_internal_syms.append((sym, upath))
 
-        printf 'cat > /run/tokamak-apply-swap.sh <<'\''SWAPEOF'\''\n'
-        printf '#!/bin/sh\nset -eu\n'
-        printf 'SID=%s\n' "$(sh_quote "$SESSION_ID")"
-        printf 'TARGET_USER=%s\n' "$(sh_quote "$TARGET_USER")"
-        cat <<'SWAPBODY'
-LOG=/var/log/tokamak-session-swap.log
+    return {
+        "not_found": sorted(set(not_found)),
+        "ver_mismatch_lines": ver_mismatch_lines,
+        "ver_mismatch_host_libs": sorted(set(ver_mismatch_host_libs)),
+        "undef_lines": undef_lines,
+        "undef_host_libs": sorted(set(undef_host_libs)),
+        "undef_internal_syms": undef_internal_syms,
+    }
+
+
+def format_ldd_issues(parsed: dict, max_undef: int = 8) -> list[str]:
+    lines: list[str] = []
+    for l in parsed["ver_mismatch_lines"]:
+        lines.append(f"  {l}")
+    for lib in parsed["not_found"]:
+        lines.append(f"  {lib} => not found")
+    seen_undef = []
+    for l in parsed["undef_lines"]:
+        if l not in seen_undef:
+            seen_undef.append(l)
+    for l in seen_undef[:max_undef]:
+        lines.append(f"  {l}")
+    if len(seen_undef) > max_undef:
+        lines.append(f"  ... (+{len(seen_undef) - max_undef} more undefined symbol lines)")
+    return lines
+
+
+def check_links(
+    prefix: Path,
+    ldpath: str,
+    *,
+    qt_plugins_dir: str = "",
+    pkg_manager: str = "",
+    max_undef: int = 8,
+    print_ok: bool = True,
+    print_hints: bool = True,
+) -> dict:
+    targets, critical = collect_link_targets(prefix, qt_plugins_dir=qt_plugins_dir)
+    tk_prefixes = (str(prefix), *ldpath.split(":"))
+    all_missing: set[str] = set()
+    critical_failures: list[str] = []
+    any_fail = False
+    report_lines: list[str] = []
+
+    for tgt in targets:
+        cp = run_cmd(["ldd", "-r", str(tgt)], env={"LD_LIBRARY_PATH": ldpath})
+        combined = (cp.stdout or "") + "\n" + (cp.stderr or "")
+        parsed = parse_ldd_output(combined, tk_prefixes)
+        has_err = bool(parsed["not_found"] or parsed["ver_mismatch_lines"] or parsed["undef_lines"])
+        if has_err:
+            any_fail = True
+            all_missing.update(parsed["not_found"])
+            if str(tgt) in critical and (parsed["not_found"] or parsed["ver_mismatch_lines"]):
+                critical_failures.append(str(tgt))
+            header = f"[WARN] Link issues in {tgt}:"
+            report_lines.append(header)
+            details = format_ldd_issues(parsed, max_undef=max_undef)
+            report_lines.extend(details)
+            if print_ok:
+                warn(f"Link issues in {tgt}:")
+                for d in details:
+                    print(d, file=sys.stderr)
+        else:
+            report_lines.append(f"[OK] {tgt}")
+            if print_ok:
+                ok(str(tgt))
+
+    if all_missing and print_hints:
+        print_missing_lib_hints(sorted(all_missing), pkg_manager)
+
+    return {
+        "ok": not any_fail,
+        "critical_ok": len(critical_failures) == 0,
+        "critical_failures": critical_failures,
+        "missing": sorted(all_missing),
+        "lines": report_lines,
+    }
+
+
+def print_missing_lib_hints(missing_libs: list[str], pkg_manager: str) -> None:
+    if not missing_libs:
+        return
+    pm_map = PKG_HINTS.get(pkg_manager, {})
+    pkgs: list[str] = []
+    other: list[str] = []
+    for lib in missing_libs:
+        pkg = pm_map.get(lib)
+        if pkg:
+            pkgs.append(pkg)
+        else:
+            other.append(lib)
+    if pkgs:
+        uniq = sorted(set(pkgs))
+        cmd_map = {
+            "dnf": f"sudo dnf install {' '.join(uniq)}",
+            "zypper": f"sudo zypper install {' '.join(uniq)}",
+            "apt": f"sudo apt install {' '.join(uniq)}",
+            "pacman": f"sudo pacman -S {' '.join(uniq)}",
+        }
+        if pkg_manager in cmd_map:
+            warn(f"Install missing host packages: {cmd_map[pkg_manager]}")
+    if other:
+        warn(f"Unresolved libraries not provided by the host: {', '.join(other)}")
+        warn(
+            "If your distro ships a different SONAME or Qt private ABI, run install.sh once with the full "
+            "Tokamak ISO (~8.5 GB) so it can isolate them inside /opt/tokamak/lib/."
+        )
+
+
+# --- Upstream metadata & image inspection -------------------------------------
+
+def fetch_remote_meta() -> dict[str, str]:
+    try:
+        req = urllib.request.Request(DOWNLOAD_JSON_URL, headers={"User-Agent": "tokamak-session"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        die(f"Failed to fetch {DOWNLOAD_JSON_URL}: {exc}")
+
+    version = str(d.get("version", "")).strip()
+    if not version:
+        die("Could not determine latest Tokamak version from download.json.")
+    raw_url = f"{R2_BASE_URL}/tokamak_{version}.raw"
+    sha_url = f"{raw_url}.sha256"
+
+    try:
+        with urllib.request.urlopen(urllib.request.Request(sha_url, headers={"User-Agent": "tokamak-session"}), timeout=20) as resp:
+            sha_line = resp.read().decode("utf-8").strip()
+    except Exception as exc:
+        die(f"Failed to fetch {sha_url}: {exc}")
+
+    sha256 = sha_line.split()[0] if sha_line else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        die(f"Invalid SHA-256 from {sha_url}: {sha_line}")
+
+    raw_mb = "?"
+    try:
+        head_req = urllib.request.Request(raw_url, method="HEAD", headers={"User-Agent": "tokamak-session"})
+        with urllib.request.urlopen(head_req, timeout=20) as resp:
+            cl = resp.headers.get("Content-Length", "")
+            if cl.isdigit():
+                raw_mb = str((int(cl) + 524288) // 1048576)
+    except Exception:
+        pass
+
+    return {
+        "version": version,
+        "built": str(d.get("built", "")).strip(),
+        "fixes_in": str(d.get("fixes_in", "")).strip(),
+        "sha256": sha256,
+        "raw_url": raw_url,
+        "raw_mb": raw_mb,
+    }
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def identify_image(path: Path) -> str:
+    with path.open("rb") as fh:
+        fh.seek(512)
+        gpt = fh.read(8)
+        fh.seek(1024)
+        erofs = fh.read(4)
+    if gpt == b"EFI PART":
+        return "iso"
+    if erofs == b"\xe2\xe1\xf5\xe0":
+        return "raw"
+    die(f"Unrecognized image format (expected GPT ISO or EROFS tokamak.raw): {path}")
+    return ""
+
+
+def parse_iso_partitions(path: Path) -> dict[str, tuple[int, int]]:
+    sector = 512
+    parts: dict[str, tuple[int, int]] = {}
+    with path.open("rb") as fh:
+        fh.seek(sector)
+        hdr = fh.read(92)
+        if len(hdr) < 92 or hdr[:8] != b"EFI PART":
+            die("Not a valid GPT image (missing EFI PART header).")
+        part_lba = struct.unpack_from("<Q", hdr, 72)[0]
+        num_entries = struct.unpack_from("<I", hdr, 80)[0]
+        entry_size = struct.unpack_from("<I", hdr, 84)[0]
+        fh.seek(part_lba * sector)
+        for _ in range(num_entries):
+            entry = fh.read(entry_size)
+            if len(entry) < 128:
+                break
+            if entry[:16] == b"\x00" * 16:
+                continue
+            first_lba, last_lba = struct.unpack_from("<QQ", entry, 32)
+            name = entry[56:128].decode("utf-16le", "replace").rstrip("\x00")
+            off = first_lba * sector
+            size = (last_lba - first_lba + 1) * sector
+            if "KDELinuxLiveExt" in name:
+                parts["ext"] = (off, size)
+            elif "KDELinuxLive" in name:
+                parts["base"] = (off, size)
+    if "base" not in parts or "ext" not in parts:
+        die("Could not locate KDELinuxLive / KDELinuxLiveExt partitions inside ISO.")
+    return parts
+
+
+def download_raw(meta: dict[str, str], cache_dir: Path) -> Path:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached = cache_dir / f"tokamak_{meta['version']}.raw"
+    part = cache_dir / f"tokamak_{meta['version']}.raw.part"
+
+    if cached.is_file():
+        log(f"Found cached {cached}; verifying SHA-256...")
+        if sha256_file(cached) == meta["sha256"]:
+            ok("Cached .raw matches expected SHA-256; skipping download.")
+            return cached
+        warn("Cached .raw checksum mismatch; re-downloading.")
+        cached.unlink(missing_ok=True)
+
+    for old in cache_dir.glob("tokamak_*.raw"):
+        if old != cached:
+            old.unlink(missing_ok=True)
+
+    log(f"Downloading tokamak_{meta['version']}.raw (~{meta['raw_mb']} MB)...")
+    if shutil.which("curl"):
+        cp = subprocess.run(["curl", "-fL", "--progress-bar", "-o", str(part), meta["raw_url"]])
+        if cp.returncode != 0:
+            part.unlink(missing_ok=True)
+            die(f"Download failed: {meta['raw_url']}")
+    else:
+        try:
+            with urllib.request.urlopen(meta["raw_url"], timeout=60) as resp, part.open("wb") as out:
+                shutil.copyfileobj(resp, out, length=1024 * 1024)
+        except Exception as exc:
+            part.unlink(missing_ok=True)
+            die(f"Download failed: {exc}")
+
+    log("Verifying SHA-256...")
+    got = sha256_file(part)
+    if got != meta["sha256"]:
+        part.unlink(missing_ok=True)
+        die(f"SHA-256 mismatch! Expected {meta['sha256']}, got {got}")
+    part.replace(cached)
+    ok(f"Verified tokamak_{meta['version']}.raw.")
+    return cached
+
+
+# --- Mounting & privileged installation engine --------------------------------
+
+class MountStack:
+    """Read-only EROFS loop mount manager with guaranteed LIFO teardown."""
+
+    def __init__(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="tokamak-mount-", dir="/run" if os.access("/run", os.W_OK) else "/tmp"))
+        self.mounts: list[Path] = []
+        self.loops: list[str] = []
+
+    def __enter__(self) -> "MountStack":
+        for mod in ("erofs", "loop"):
+            if shutil.which("modprobe"):
+                run_cmd(["modprobe", mod])
+        return self
+
+    def mount_erofs(self, file_path: Path, name: str, offset: int | None = None, size: int | None = None) -> Path:
+        cmd = ["losetup", "--find", "--show", "--read-only"]
+        if offset is not None and size is not None:
+            cmd += ["--offset", str(offset), "--sizelimit", str(size)]
+        cmd.append(str(file_path))
+        cp = run_cmd(cmd)
+        if cp.returncode != 0 or not cp.stdout.strip():
+            die(f"losetup failed for {file_path}: {cp.stderr.strip()}")
+        loop_dev = cp.stdout.strip()
+        self.loops.append(loop_dev)
+
+        mnt = self.root / name
+        mnt.mkdir(parents=True, exist_ok=True)
+        cp_m = run_cmd(["mount", "-t", "erofs", "-o", "ro", loop_dev, str(mnt)])
+        if cp_m.returncode != 0:
+            die(f"Failed to mount {loop_dev} as erofs: {cp_m.stderr.strip()}")
+        self.mounts.append(mnt)
+        return mnt
+
+    def close(self) -> None:
+        while self.mounts:
+            mnt = self.mounts.pop()
+            for _ in range(6):
+                cp = run_cmd(["umount", str(mnt)])
+                if cp.returncode == 0 or not os.path.ismount(str(mnt)):
+                    break
+                time.sleep(0.25)
+        while self.loops:
+            dev = self.loops.pop()
+            for _ in range(4):
+                cp = run_cmd(["losetup", "-d", dev])
+                if cp.returncode == 0:
+                    break
+                time.sleep(0.2)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def inspect_tokamak_requirements(tk_src: Path) -> dict:
+    min_glibc_t: tuple[int, ...] = ()
+    min_glibc = ""
+    min_glibcxx_t: tuple[int, ...] = ()
+    min_glibcxx = ""
+
+    probe_rels = (
+        "bin/startplasma-wayland",
+        "bin/kwin_wayland",
+        "bin/plasmashell",
+        "bin/kded6",
+        "lib/libQt6Core.so.6",
+        "lib/libQt6Gui.so.6",
+        "lib/libkwin.so.6",
+        "lib/libUnion.so.6",
+    )
+    for rel in probe_rels:
+        p = tk_src / rel
+        if not p.exists():
+            continue
+        abi = read_elf_abi(p)
+        all_needs = set().union(*abi["verneed"].values()) if abi["verneed"] else set()
+        g = max_prefixed_ver(all_needs, "GLIBC_")
+        if g and parse_ver_tuple(g) > min_glibc_t:
+            min_glibc_t = parse_ver_tuple(g)
+            min_glibc = g
+        gx = max_prefixed_ver(all_needs, "GLIBCXX_")
+        if gx and parse_ver_tuple(gx) > min_glibcxx_t:
+            min_glibcxx_t = parse_ver_tuple(gx)
+            min_glibcxx = gx
+
+    qt_core = tk_src / "lib/libQt6Core.so.6"
+    qt_priv = extract_qt_priv_abi(read_elf_abi(qt_core)["verdef"]) if qt_core.exists() else ""
+    return {
+        "qt_ver": qt_ver_in_dir(tk_src / "lib"),
+        "qt_priv_abi": qt_priv,
+        "min_glibc": min_glibc,
+        "min_glibcxx": min_glibcxx,
+        "has_style": (tk_src / "share/union/styles/tokamak").is_dir(),
+    }
+
+
+def decide_compat_mode(host: dict, tk_req: dict) -> tuple[str, str]:
+    qt_match = bool(host["qt_ver"] and tk_req["qt_ver"] and host["qt_ver"] == tk_req["qt_ver"])
+    priv_match = bool(host["qt_priv_abi"] and tk_req["qt_priv_abi"] and host["qt_priv_abi"] == tk_req["qt_priv_abi"])
+    if qt_match and priv_match:
+        return "native", "Host Qt version and private ABI match Tokamak."
+    reasons = []
+    if not qt_match:
+        reasons.append(f"Qt version host={host['qt_ver'] or 'unknown'} vs tokamak={tk_req['qt_ver'] or 'unknown'}")
+    if not priv_match:
+        reasons.append(
+            f"Qt private ABI host={host['qt_priv_abi'] or 'unknown'} vs tokamak={tk_req['qt_priv_abi'] or 'unknown'}"
+        )
+    return "isolated-qt", "; ".join(reasons)
+
+
+def can_reuse_saved_compat(tk_req: dict) -> bool:
+    saved = read_compat_manifest()
+    if saved.get("mode") != "isolated-qt":
+        return False
+    if saved.get("qt_ver") != tk_req["qt_ver"] or saved.get("qt_priv_abi") != tk_req["qt_priv_abi"]:
+        return False
+    if not (OPT_DIR / "lib/qt6/plugins/platforms/libqwayland.so").exists():
+        return False
+    return True
+
+
+def find_soname_aliases(tk_src: Path, host: dict) -> dict[str, str]:
+    """Return {soname: host_target_path} for safe same-ABI distro SONAME differences."""
+    aliases: dict[str, str] = {}
+    for soname, alts in SONAME_ALIASES.items():
+        if (tk_src / "lib" / soname).exists():
+            continue
+        if find_host_lib(soname, host["libdir"]):
+            continue
+        target = ""
+        for alt in alts:
+            target = find_host_lib(alt, host["libdir"])
+            if target:
+                break
+        if not target:
+            for alt in alts:
+                for d in [host["libdir"]] + candidate_host_libdirs():
+                    m = sorted(glob.glob(os.path.join(d, f"{alt}.*")))
+                    if m:
+                        target = m[0]
+                        break
+                if target:
+                    break
+        if target:
+            aliases[soname] = target
+    return aliases
+
+
+def plan_compat_layer(
+    tk_src: Path,
+    base_mnt: Path | None,
+    host: dict,
+    tk_req: dict,
+    compat_mode: str,
+    reuse_existing: bool,
+) -> dict:
+    """Resolve aliases, isolated Qt compat runtime, and reactive ldd-r shims without modifying /opt."""
+    aliases = find_soname_aliases(tk_src, host)
+    shims: dict[str, str] = {}  # {soname: real_source_file}
+    copy_qt_runtime_from: str = ""  # "base" | "existing" | ""
+
+    base_subdirs = ("usr/lib", f"usr/lib/{platform.machine()}-linux-gnu", "usr/lib/x86_64-linux-gnu", "usr/lib64")
+
+    def queue_shim(soname: str, src_real: str) -> None:
+        if not src_real or not os.path.isfile(src_real):
+            return
+        if (tk_src / "lib" / soname).exists() or soname in shims or soname in aliases:
+            return
+        shims[soname] = src_real
+
+    # Layer 2: Isolated Qt 6 runtime
+    if compat_mode == "isolated-qt":
+        if base_mnt is not None:
+            copy_qt_runtime_from = "base"
+            for soname in ISOLATED_QT_LIBS:
+                if (tk_src / "lib" / soname).exists():
+                    continue
+                src = resolve_lib_in_root(base_mnt, soname, base_subdirs)
+                if src:
+                    queue_shim(soname, src)
+        elif reuse_existing:
+            copy_qt_runtime_from = "existing"
+            saved = read_compat_manifest()
+            for soname in saved.get("shims", {}):
+                if (tk_src / "lib" / soname).exists():
+                    continue
+                src = resolve_lib_in_root(OPT_DIR / "lib", soname)
+                if src:
+                    queue_shim(soname, src)
+
+    # Build temporary symlink dir so ldd -r sees queued aliases & shims during BFS
+    with tempfile.TemporaryDirectory(prefix="tokamak-shimcheck-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+
+        def link_into_tmp(soname: str, target: str) -> None:
+            dst = tmp_path / soname
+            dst.unlink(missing_ok=True)
+            dst.symlink_to(target)
+
+        for s, t in aliases.items():
+            link_into_tmp(s, t)
+        for s, t in shims.items():
+            link_into_tmp(s, t)
+
+        ld_check = f"{tk_src / 'lib'}:{tmp_path}"
+        if compat_mode == "isolated-qt":
+            if copy_qt_runtime_from == "base" and base_mnt is not None:
+                qt_plugins_dir = str(base_mnt / "usr/lib/qt6/plugins")
+            elif copy_qt_runtime_from == "existing":
+                qt_plugins_dir = str(OPT_DIR / "lib/qt6/plugins")
+            else:
+                qt_plugins_dir = ""
+        else:
+            qt_plugins_dir = host["qt_plugins"]
+
+        # Layer 3: Reactive ldd -r closure (handles not found, version mismatch, undefined symbols)
+        tried: set[str] = set(aliases) | set(shims)
+        tk_prefixes = (str(tk_src), str(tmp_path))
+        has_nm = bool(shutil.which("nm"))
+
+        def lib_defines_symbol(lib_file: str, sym: str) -> bool:
+            if not has_nm:
+                return False
+            cp_nm = run_cmd(["nm", "-D", "--defined-only", lib_file])
+            return cp_nm.returncode == 0 and any(line.split()[-1] == sym for line in cp_nm.stdout.splitlines() if line.strip())
+
+        for _pass in range(4):
+            added = 0
+            targets, _ = collect_link_targets(tk_src, qt_plugins_dir=qt_plugins_dir)
+            scan_list = list(targets) + [Path(p) for p in shims.values()]
+            candidates: set[str] = set()
+            internal_undefs: list[tuple[str, str]] = []
+
+            for tgt in scan_list:
+                if not tgt.exists():
+                    continue
+                cp = run_cmd(["ldd", "-r", str(tgt)], env={"LD_LIBRARY_PATH": ld_check})
+                parsed = parse_ldd_output((cp.stdout or "") + "\n" + (cp.stderr or ""), tk_prefixes)
+                candidates.update(parsed["not_found"])
+                candidates.update(parsed["ver_mismatch_host_libs"])
+                candidates.update(parsed["undef_host_libs"])
+                internal_undefs.extend(parsed["undef_internal_syms"])
+
+            # If an internal Tokamak binary/lib has an undefined symbol (e.g. dolphin needing newer libKF6ConfigWidgets),
+            # locate which direct DT_NEEDED library in BASE_MNT (or previous /opt/tokamak/lib) defines it.
+            if internal_undefs and has_nm:
+                by_consumer: dict[str, set[str]] = {}
+                for sym, consumer in internal_undefs:
+                    by_consumer.setdefault(consumer, set()).add(sym)
+                for consumer, syms in by_consumer.items():
+                    for needed_lib in read_elf_abi(consumer)["needed"]:
+                        if needed_lib in tried or is_core_system_lib(needed_lib) or (tk_src / "lib" / needed_lib).exists():
+                            continue
+                        src = resolve_lib_in_root(base_mnt, needed_lib, base_subdirs) if base_mnt is not None else ""
+                        if not src and (OPT_DIR / "lib").is_dir():
+                            src = resolve_lib_in_root(OPT_DIR / "lib", needed_lib)
+                        if src and any(lib_defines_symbol(src, s) for s in syms):
+                            candidates.add(needed_lib)
+
+            for soname in sorted(candidates):
+                if not soname or soname in tried or is_core_system_lib(soname):
+                    continue
+                tried.add(soname)
+                src = ""
+                if base_mnt is not None:
+                    src = resolve_lib_in_root(base_mnt, soname, base_subdirs)
+                if not src and (OPT_DIR / "lib").is_dir():
+                    src = resolve_lib_in_root(OPT_DIR / "lib", soname)
+                if src:
+                    queue_shim(soname, src)
+                    link_into_tmp(soname, src)
+                    added += 1
+
+            if added == 0:
+                break
+
+        link_res = check_links(
+            tk_src,
+            ld_check,
+            qt_plugins_dir=qt_plugins_dir,
+            pkg_manager=host["pkg_manager"],
+            print_ok=True,
+            print_hints=True,
+        )
+
+    return {
+        "mode": compat_mode,
+        "aliases": aliases,
+        "shims": shims,
+        "copy_qt_runtime_from": copy_qt_runtime_from,
+        "link_res": link_res,
+    }
+
+
+def copy_qt_runtime_trees(src_qt_root: Path, dst_qt_root: Path, curated: bool = True) -> None:
+    """Copy Qt 6 plugins and QML trees strictly inside /opt/tokamak.new/lib/qt6/."""
+    src_plugins = src_qt_root / "plugins"
+    dst_plugins = dst_qt_root / "plugins"
+    dst_plugins.mkdir(parents=True, exist_ok=True)
+
+    if curated:
+        for d in ISOLATED_QT_PLUGIN_DIRS:
+            s = src_plugins / d
+            if s.is_dir():
+                shutil.copytree(s, dst_plugins / d, symlinks=True, dirs_exist_ok=True)
+        for d, pat in ISOLATED_QT_CURATED_PLUGINS.items():
+            s = src_plugins / d
+            if not s.is_dir():
+                continue
+            out_d = dst_plugins / d
+            out_d.mkdir(parents=True, exist_ok=True)
+            for item in s.glob(pat):
+                if item.is_file() or item.is_symlink():
+                    shutil.copy2(item, out_d / item.name, follow_symlinks=False)
+    else:
+        if src_plugins.is_dir():
+            shutil.copytree(src_plugins, dst_plugins, symlinks=True, dirs_exist_ok=True)
+
+    src_qml = src_qt_root / "qml"
+    dst_qml = dst_qt_root / "qml"
+    dst_qml.mkdir(parents=True, exist_ok=True)
+    if curated:
+        for entry in ISOLATED_QT_QML_ENTRIES:
+            s = src_qml / entry
+            if s.is_dir():
+                shutil.copytree(s, dst_qml / entry, symlinks=True, dirs_exist_ok=True)
+            elif s.is_file() or s.is_symlink():
+                shutil.copy2(s, dst_qml / entry, follow_symlinks=False)
+    else:
+        if src_qml.is_dir():
+            shutil.copytree(src_qml, dst_qml, symlinks=True, dirs_exist_ok=True)
+
+
+def patch_tokamak_session_files(stage_dir: Path, host: dict, compat_mode: str) -> None:
+    """Patch hardcoded Arch paths inside /opt/tokamak.new (never host /usr)."""
+    sess = stage_dir / "libexec/tokamak-session"
+    if sess.is_file():
+        text = sess.read_text(encoding="utf-8")
+        helper = host["plasma_dbus_helper"]
+        if helper and helper != "/usr/lib/plasma-dbus-run-session-if-needed":
+            text = text.replace("/usr/lib/plasma-dbus-run-session-if-needed", helper)
+
+        qt_plug_line = "export QT_PLUGIN_PATH=$P/lib/plugins:$P/lib/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
+        qt_qml_line = "export QML_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml${QML_IMPORT_PATH:+:$QML_IMPORT_PATH}"
+
+        if compat_mode == "isolated-qt":
+            # Do not inherit or append incompatible host Qt plugin/QML dirs
+            text = text.replace(qt_plug_line, "export QT_PLUGIN_PATH=$P/lib/plugins:$P/lib/qt6/plugins")
+            text = text.replace(qt_qml_line, "export QML_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml")
+        else:
+            if host["qt_plugins"] and host["qt_plugins"] != "/usr/lib/qt6/plugins" and host["qt_plugins"] not in text:
+                text = text.replace(qt_plug_line, f"{qt_plug_line}:{host['qt_plugins']}")
+            if host["qt_qml"] and host["qt_qml"] != "/usr/lib/qt6/qml" and host["qt_qml"] not in text:
+                text = text.replace(qt_qml_line, f"{qt_qml_line}:{host['qt_qml']}")
+
+        sess.write_text(text, encoding="utf-8")
+        os.chmod(sess, 0o755)
+
+    restore_unit = stage_dir / "lib/systemd/user/plasma-restoresession.service"
+    if restore_unit.is_file() and host["qdbus_bin"] and host["qdbus_bin"] != "/usr/lib/qt6/bin/qdbus":
+        txt = restore_unit.read_text(encoding="utf-8")
+        restore_unit.write_text(txt.replace("/usr/lib/qt6/bin/qdbus", host["qdbus_bin"]), encoding="utf-8")
+
+
+def apply_selinux_labels() -> None:
+    if detect_selinux() in ("Disabled", "unavailable"):
+        return
+    if shutil.which("restorecon"):
+        run_cmd(["restorecon", "-RF", str(OPT_DIR), str(DESKTOP_ENTRY)])
+    if shutil.which("chcon"):
+        for d in (OPT_DIR / "lib", OPT_DIR / "mesa/lib"):
+            if d.is_dir():
+                run_cmd(["chcon", "-R", "-t", "lib_t", str(d)])
+        for d in (OPT_DIR / "bin", OPT_DIR / "libexec", OPT_DIR / "lib/libexec", OPT_DIR / "mesa/libexec"):
+            if d.is_dir():
+                run_cmd(["chcon", "-R", "-t", "bin_t", str(d)])
+
+
+def copy_user_assets(src_root: Path, user_data: Path, user_home: Path) -> None:
+    for rel in ("icons", "color-schemes", "plasma/desktoptheme", "plasma/look-and-feel", "union/styles"):
+        (user_data / rel).mkdir(parents=True, exist_ok=True)
+
+    def copy_tree_writable(src: Path, dst: Path) -> None:
+        if not src.is_dir():
+            return
+        if dst.exists() or dst.is_symlink():
+            shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(src, dst, symlinks=True)
+        for root, dirs, files in os.walk(dst):
+            for name in dirs:
+                p = Path(root) / name
+                if not p.is_symlink():
+                    os.chmod(p, p.stat().st_mode | stat.S_IWUSR)
+            for name in files:
+                p = Path(root) / name
+                if not p.is_symlink():
+                    os.chmod(p, p.stat().st_mode | stat.S_IWUSR)
+
+    copy_tree_writable(src_root / "share/icons/tokamak", user_data / "icons/tokamak")
+    if (user_data / "icons/tokamak").is_dir() and shutil.which("gtk-update-icon-cache"):
+        run_cmd(["gtk-update-icon-cache", "-f", str(user_data / "icons/tokamak")])
+
+    copy_tree_writable(src_root / "share/plasma/desktoptheme/union", user_data / "plasma/desktoptheme/union")
+
+    for f in (src_root / "share/color-schemes").glob("Tokamak*.colors"):
+        if f.is_file():
+            dst = user_data / "color-schemes" / f.name
+            shutil.copy2(f, dst)
+            os.chmod(dst, dst.stat().st_mode | stat.S_IWUSR)
+
+    for d in (src_root / "share/plasma/look-and-feel").glob("org.kde.tokamak*.desktop"):
+        copy_tree_writable(d, user_data / "plasma/look-and-feel" / d.name)
+
+    for d in (src_root / "share/union/styles").glob("tokamak*"):
+        copy_tree_writable(d, user_data / "union/styles" / d.name)
+
+    if shutil.which("kbuildsycoca6"):
+        run_cmd(["kbuildsycoca6", "--noincremental"], env={"HOME": str(user_home)})
+
+
+def stage_to_opt_new(
+    tk_src: Path,
+    base_mnt: Path | None,
+    host: dict,
+    tk_req: dict,
+    meta: dict[str, str],
+    plan: dict,
+) -> None:
+    shutil.rmtree(OPT_NEW, ignore_errors=True)
+    shutil.rmtree(OPT_OLD, ignore_errors=True)
+
+    log("Staging /opt/tokamak.new...")
+    cp = run_cmd(["cp", "-a", str(tk_src), str(OPT_NEW)])
+    if cp.returncode != 0:
+        die(f"Failed to copy {tk_src} to {OPT_NEW}: {cp.stderr.strip()}")
+    run_cmd(["chown", "-R", "root:root", str(OPT_NEW)], check=True)
+
+    lib_dst = OPT_NEW / "lib"
+    installed_shims: dict[str, str] = {}
+    for soname, src_real in plan["shims"].items():
+        real_name = os.path.basename(src_real)
+        dst_file = lib_dst / real_name
+        shutil.copy2(src_real, dst_file)
+        os.chmod(dst_file, 0o755)
+        os.chown(dst_file, 0, 0)
+        if real_name != soname:
+            link_path = lib_dst / soname
+            link_path.unlink(missing_ok=True)
+            link_path.symlink_to(real_name)
+        installed_shims[soname] = real_name
+
+    for soname, target in plan["aliases"].items():
+        link_path = lib_dst / soname
+        link_path.unlink(missing_ok=True)
+        link_path.symlink_to(target)
+
+    if plan["copy_qt_runtime_from"] == "base" and base_mnt is not None:
+        log("Bundling isolated Qt 6 plugins and QML runtime into /opt/tokamak.new/lib/qt6/...")
+        copy_qt_runtime_trees(base_mnt / "usr/lib/qt6", OPT_NEW / "lib/qt6", curated=True)
+        run_cmd(["chown", "-R", "root:root", str(OPT_NEW / "lib/qt6")], check=True)
+    elif plan["copy_qt_runtime_from"] == "existing" and (OPT_DIR / "lib/qt6").is_dir():
+        log("Carrying forward isolated Qt 6 plugins and QML runtime from /opt/tokamak/lib/qt6/...")
+        copy_qt_runtime_trees(OPT_DIR / "lib/qt6", OPT_NEW / "lib/qt6", curated=False)
+        run_cmd(["chown", "-R", "root:root", str(OPT_NEW / "lib/qt6")], check=True)
+
+    patch_tokamak_session_files(OPT_NEW, host, plan["mode"])
+    write_state_file(OPT_NEW, meta)
+    write_compat_manifest(
+        OPT_NEW,
+        {
+            "mode": plan["mode"],
+            "qt_ver": tk_req["qt_ver"],
+            "qt_priv_abi": tk_req["qt_priv_abi"],
+            "aliases": plan["aliases"],
+            "shims": installed_shims,
+            "has_qt6_tree": (OPT_NEW / "lib/qt6").is_dir(),
+        },
+    )
+
+
+def build_swap_script(session_id: str, target_user: str) -> str:
+    return f"""#!/bin/sh
+set -eu
+LOG={sh_quote(str(SWAP_LOG))}
 exec >>"$LOG" 2>&1
+SID={sh_quote(session_id)}
+TARGET_USER={sh_quote(target_user)}
 echo "=== $(date -Iseconds) tokamak-session-swap started ==="
 echo "Waiting for session $SID to exit..."
 while loginctl show-session "$SID" >/dev/null 2>&1; do
@@ -1107,97 +1525,889 @@ if [ -f /run/tokamak-desktop.staged ]; then
     rm -f /run/tokamak-desktop.staged
     echo "Updated /usr/share/wayland-sessions/tokamak.desktop"
 fi
-if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null || echo Disabled)" != "Disabled" ] \
-   && command -v restorecon >/dev/null 2>&1; then
-    restorecon -RF /opt/tokamak /usr/share/wayland-sessions/tokamak.desktop >/dev/null 2>&1 || true
-    echo "Restored SELinux labels"
+if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null || echo Disabled)" != "Disabled" ]; then
+    command -v restorecon >/dev/null 2>&1 && restorecon -RF /opt/tokamak /usr/share/wayland-sessions/tokamak.desktop >/dev/null 2>&1 || true
+    if command -v chcon >/dev/null 2>&1; then
+        chcon -R -t lib_t /opt/tokamak/lib >/dev/null 2>&1 || true
+        [ -d /opt/tokamak/mesa/lib ] && chcon -R -t lib_t /opt/tokamak/mesa/lib >/dev/null 2>&1 || true
+        chcon -R -t bin_t /opt/tokamak/bin /opt/tokamak/libexec /opt/tokamak/lib/libexec >/dev/null 2>&1 || true
+        [ -d /opt/tokamak/mesa/libexec ] && chcon -R -t bin_t /opt/tokamak/mesa/libexec >/dev/null 2>&1 || true
+    fi
+    echo "Applied SELinux contexts"
 fi
 if [ -f /run/tokamak-update-assets.sh ]; then
     if command -v runuser >/dev/null 2>&1; then
-        if runuser -u "$TARGET_USER" -- /bin/sh /run/tokamak-update-assets.sh; then
-            echo "Refreshed user assets for $TARGET_USER"
-        else
-            echo "WARN: user asset refresh returned non-zero"
-        fi
-    else
-        echo "WARN: runuser not found; skipped user asset refresh"
+        runuser -u "$TARGET_USER" -- /bin/sh /run/tokamak-update-assets.sh && echo "Refreshed user assets" || echo "WARN: user asset refresh failed"
     fi
     rm -f /run/tokamak-update-assets.sh
 fi
 echo "=== $(date -Iseconds) tokamak-session-swap finished ==="
 rm -f /run/tokamak-apply-swap.sh
-SWAPBODY
-        printf 'SWAPEOF\nchmod 700 /run/tokamak-apply-swap.sh\n'
-        printf 'systemd-run --unit=tokamak-session-swap --collect /bin/sh /run/tokamak-apply-swap.sh\n'
-    } > "$STAGE_SCRIPT"
-    chmod 755 "$STAGE_SCRIPT"
+"""
 
-    log "Staging new build in /opt/tokamak.new and arming swap on logout (requires root once)..."
-    run_privileged "$STAGE_SCRIPT"
-    ok "Staged in /opt/tokamak.new — your running session is untouched."
 
-    if [[ "$STAGE_MODE" == "logout" ]]; then
-        log "Logging out now. Swap finishes in ~1 second once the session closes — log right back into Tokamak."
-        sleep 1
-        if [[ -n "$HOST_QDBUS" ]] && "$HOST_QDBUS" org.kde.Shutdown /Shutdown org.kde.Shutdown.logout >/dev/null 2>&1; then
-            exit 0
-        fi
-        loginctl terminate-session "$SESSION_ID"
-        exit 0
-    fi
+def privileged_apply(job_file: Path) -> int:
+    """Single-elevation root worker: mount image, check ABI, stage, swap or arm logout swap."""
+    job = json.loads(job_file.read_text(encoding="utf-8"))
+    image_path = Path(job["image_path"])
+    img_type = job["img_type"]
+    meta = dict(job["meta"])
+    dry_run = bool(job["dry_run"])
+    force = bool(job["force"])
+    live_session = bool(job["live_session"])
+    copy_assets = bool(job["copy_user_assets"])
+    session_id = job.get("session_id", "")
+    target_user = job["target_user"]
+    user_data = Path(job["user_data"])
+    user_home = Path(job["user_home"])
 
-    ok "Armed! When you log out, /opt/tokamak will swap atomically (~1 second)."
-    exit 0
-fi
+    host = detect_host()
+    if host["arch"] != "x86_64":
+        die(f"Unsupported architecture '{host['arch']}'. Tokamak builds are x86_64 only.")
+    if host["erofs"] == "missing":
+        die("Kernel EROFS support is missing (neither built-in nor loadable module).")
+    if not dry_run and host["readonly_usr"] and not force:
+        die(
+            "Detected a read-only /usr (immutable/ostree distro). "
+            "Installing /usr/share/wayland-sessions/tokamak.desktop requires a writable /usr."
+        )
+    if not host["plasma_dbus_helper"]:
+        warn("plasma-dbus-run-session-if-needed not found on host; Tokamak login requires KDE Plasma Wayland (plasma-workspace).")
 
-# --- Standard install (outside Tokamak session) -------------------------------
-STAGE_SCRIPT="$(mktemp /tmp/tokamak-session-install.XXXXXX.sh)"
-{
-    printf '#!/bin/sh\nset -eu\n'
-    emit_stage_new_cmds
-    cat <<'SWAPINLINE'
-[ -d /opt/tokamak ] && mv /opt/tokamak /opt/tokamak.old
-if mv /opt/tokamak.new /opt/tokamak; then
-    rm -rf /opt/tokamak.old
-else
-    [ -d /opt/tokamak.old ] && mv /opt/tokamak.old /opt/tokamak
-    exit 1
-fi
-SWAPINLINE
-    printf 'install -Dm644 %s /usr/share/wayland-sessions/tokamak.desktop\n' "$(sh_quote "$DESKTOP_SRC")"
-    emit_selinux_relabel_cmds
-} > "$STAGE_SCRIPT"
-chmod 755 "$STAGE_SCRIPT"
+    stack = MountStack()
 
-log "Installing /opt/tokamak and /usr/share/wayland-sessions/tokamak.desktop (requires root)..."
-run_privileged "$STAGE_SCRIPT"
+    def _handle_sig(signum, _frame):
+        stack.close()
+        raise SystemExit(128 + signum)
 
-if [[ "$COPY_USER_ASSETS" -eq 1 ]]; then
-    log "Copying user-space theme assets to $USER_DATA_DIR/..."
-    ASSET_SCRIPT="$(mktemp /tmp/tokamak-assets.XXXXXX.sh)"
-    emit_user_assets_cmds "$TK_SRC" "$USER_DATA_DIR" "$HOME" > "$ASSET_SCRIPT"
-    sh "$ASSET_SCRIPT"
-    rm -f "$ASSET_SCRIPT"
-    ASSET_SCRIPT=""
-fi
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
 
-log "Verifying installed /opt/tokamak binaries..."
-if check_links /opt/tokamak /opt/tokamak/lib; then
-    ok "All core Tokamak binaries and plugins resolved cleanly."
-else
-    warn "Some binaries reported link warnings (see above)."
-fi
+    with stack:
+        base_mnt: Path | None = None
+        if img_type == "iso":
+            log(f"Using ISO: {image_path}")
+            parts = parse_iso_partitions(image_path)
+            log("Mounting ISO partitions read-only...")
+            base_mnt = stack.mount_erofs(image_path, "base", *parts["base"])
+            ext_mnt = stack.mount_erofs(image_path, "ext", *parts["ext"])
+            raw_file = ext_mnt / "usr/share/tokamak/tokamak.raw"
+            if not raw_file.is_file():
+                die(f"tokamak.raw not found inside KDELinuxLiveExt ({raw_file})")
+            if not meta.get("sha256"):
+                log("Computing SHA-256 of inner tokamak.raw...")
+                meta["sha256"] = sha256_file(raw_file)
+            if not meta.get("version"):
+                m_ver = re.search(r"(\d{12})", image_path.name)
+                if m_ver:
+                    meta["version"] = m_ver.group(1)
+            raw_mnt = stack.mount_erofs(raw_file, "raw")
+            meta["source"] = meta.get("source") or "iso"
+        else:
+            log(f"Using standalone Tokamak image: {image_path}")
+            log("Mounting EROFS image read-only...")
+            if not meta.get("sha256"):
+                meta["sha256"] = sha256_file(image_path)
+            raw_mnt = stack.mount_erofs(image_path, "raw")
+            meta["source"] = meta.get("source") or "raw"
 
-# Opt-in prompt for notify-only update checks (default OFF)
-if [[ -t 0 ]] && command -v systemctl >/dev/null 2>&1 \
-   && ! systemctl --user is-enabled "${TIMER_NAME}.timer" >/dev/null 2>&1; then
-    printf '\n'
-    read -r -p "Enable notify-only background update checks (login + every 6h, default No)? [y/N] " timer_ans
-    [[ "$timer_ans" =~ ^[Yy]$ ]] && enable_auto_check
-fi
+        tk_src = raw_mnt / "opt/tokamak"
+        desktop_src = raw_mnt / "usr/share/wayland-sessions/tokamak.desktop"
+        if not tk_src.is_dir() or not desktop_src.is_file():
+            die("Invalid Tokamak image: missing /opt/tokamak or tokamak.desktop.")
 
-cat <<'EOF'
+        tk_req = inspect_tokamak_requirements(tk_src)
+        if tk_req["has_style"]:
+            log("Tokamak visual style: included in this build.")
+        else:
+            warn("Tokamak visual style (share/union/styles/tokamak) was NOT found in this build.")
 
+        log(
+            f"ABI check — Tokamak: Qt {tk_req['qt_ver'] or '?'} ({tk_req['qt_priv_abi'] or '?'}), "
+            f"glibc>={tk_req['min_glibc'] or '?'}, GLIBCXX>={tk_req['min_glibcxx'] or '?'}"
+        )
+        log(
+            f"ABI check — Host:    Qt {host['qt_ver'] or '?'} ({host['qt_priv_abi'] or '?'}) in {host['libdir']}, "
+            f"glibc={host['glibc'] or '?'}, GLIBCXX={host['glibcxx'] or '?'}"
+        )
+
+        # Hard ABI floor checks (glibc / libstdc++)
+        if tk_req["min_glibc"] and host["glibc"] and parse_ver_tuple(host["glibc"]) < parse_ver_tuple(tk_req["min_glibc"]):
+            msg = f"Host glibc ({host['glibc']}) is older than Tokamak requires (>= {tk_req['min_glibc']})."
+            if not force:
+                die(msg + " Tokamak binaries cannot run on this host without a newer glibc.")
+            warn(msg + " Continuing because --force was set.")
+
+        if tk_req["min_glibcxx"] and host["glibcxx"] and parse_ver_tuple(host["glibcxx"]) < parse_ver_tuple(tk_req["min_glibcxx"]):
+            msg = f"Host libstdc++ (GLIBCXX_{host['glibcxx']}) is older than Tokamak requires (GLIBCXX_{tk_req['min_glibcxx']})."
+            if not force:
+                die(msg + " Tokamak binaries cannot run on this host without a newer libstdc++.")
+            warn(msg + " Continuing because --force was set.")
+
+        compat_mode, reason = decide_compat_mode(host, tk_req)
+        reuse_existing = (compat_mode == "isolated-qt" and base_mnt is None and can_reuse_saved_compat(tk_req))
+        if compat_mode == "native":
+            ok(f"Compatibility mode: native ({reason})")
+        else:
+            log(f"Compatibility mode: isolated-qt ({reason})")
+            if base_mnt is None and not reuse_existing:
+                msg = (
+                    "Standalone .raw (~545 MB) cannot link against this host's Qt 6 libraries/plugins "
+                    f"({reason}).\n"
+                    "  Fix: Download the full Tokamak KDE Linux ISO once from https://nicco.love/tokamak/#desktop\n"
+                    "       and run: ./install.sh /path/to/tokamak-kde-linux_*.iso\n"
+                    "  install.sh will bundle the matching Qt 6 runtime strictly inside /opt/tokamak/ (never touching /usr).\n"
+                    "  Future './install.sh --update' (~545 MB) runs will reuse it automatically."
+                )
+                if not force and not dry_run:
+                    die(msg)
+                warn(msg)
+
+        log("Resolving compatibility aliases, shims, and verifying binary links...")
+        plan = plan_compat_layer(tk_src, base_mnt, host, tk_req, compat_mode, reuse_existing)
+
+        if plan["aliases"]:
+            for s, t in sorted(plan["aliases"].items()):
+                log(f"  Alias: /opt/tokamak/lib/{s} -> {t}")
+        if plan["shims"]:
+            log(f"  Isolated shims queued: {len(plan['shims'])} libraries (strictly inside /opt/tokamak/lib/)")
+
+        if dry_run:
+            if plan["link_res"]["critical_ok"]:
+                ok("Dry run passed: all critical session binaries resolved cleanly.")
+                return 0
+            warn("Dry run found critical link issues above.")
+            return 1
+
+        if not plan["link_res"]["critical_ok"] and not force:
+            die(
+                "Aborting install because critical session binaries failed link verification: "
+                + ", ".join(plan["link_res"]["critical_failures"])
+                + "\nFix the missing dependencies above (or install once with the full Tokamak ISO). "
+                "Use --force to override."
+            )
+
+        stage_to_opt_new(tk_src, base_mnt, host, tk_req, meta, plan)
+
+        if live_session:
+            run_cmd(["systemctl", "stop", "tokamak-session-swap.service"])
+            run_cmd(["systemctl", "reset-failed", "tokamak-session-swap.service"])
+            Path("/run/tokamak-update-assets.sh").unlink(missing_ok=True)
+            shutil.copy2(desktop_src, "/run/tokamak-desktop.staged")
+            os.chmod("/run/tokamak-desktop.staged", 0o644)
+
+            if copy_assets:
+                asset_sh = Path("/run/tokamak-update-assets.sh")
+                asset_sh.write_text(
+                    f"""#!/bin/sh
+set -eu
+SRC_ROOT=/opt/tokamak
+TARGET_DATA={sh_quote(str(user_data))}
+TARGET_HOME={sh_quote(str(user_home))}
+mkdir -p "$TARGET_DATA/icons" "$TARGET_DATA/color-schemes" "$TARGET_DATA/plasma/desktoptheme" "$TARGET_DATA/plasma/look-and-feel" "$TARGET_DATA/union/styles"
+copy_dir() {{ [ -d "$1" ] || return 0; rm -rf "$2"; cp -a "$1" "$2"; chmod -R u+w "$2"; }}
+copy_dir "$SRC_ROOT/share/icons/tokamak" "$TARGET_DATA/icons/tokamak"
+[ -d "$TARGET_DATA/icons/tokamak" ] && command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f "$TARGET_DATA/icons/tokamak" >/dev/null 2>&1 || true
+copy_dir "$SRC_ROOT/share/plasma/desktoptheme/union" "$TARGET_DATA/plasma/desktoptheme/union"
+for f in "$SRC_ROOT"/share/color-schemes/Tokamak*.colors; do [ -f "$f" ] || continue; cp -a "$f" "$TARGET_DATA/color-schemes/"; chmod u+w "$TARGET_DATA/color-schemes/$(basename "$f")"; done
+for d in "$SRC_ROOT"/share/plasma/look-and-feel/org.kde.tokamak*.desktop; do copy_dir "$d" "$TARGET_DATA/plasma/look-and-feel/$(basename "$d")"; done
+for d in "$SRC_ROOT"/share/union/styles/tokamak*; do copy_dir "$d" "$TARGET_DATA/union/styles/$(basename "$d")"; done
+HOME="$TARGET_HOME"; export HOME
+command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+""",
+                    encoding="utf-8",
+                )
+                os.chmod(asset_sh, 0o755)
+
+            swap_sh = Path("/run/tokamak-apply-swap.sh")
+            swap_sh.write_text(build_swap_script(session_id, target_user), encoding="utf-8")
+            os.chmod(swap_sh, 0o700)
+            cp = run_cmd(["systemd-run", "--unit=tokamak-session-swap", "--collect", "/bin/sh", str(swap_sh)])
+            if cp.returncode != 0:
+                die(f"Failed to arm tokamak-session-swap.service: {cp.stderr.strip()}")
+            ok("Staged in /opt/tokamak.new and armed logout swap (running session untouched).")
+            return 0
+
+        # Atomic swap outside Tokamak session
+        log("Swapping /opt/tokamak.new -> /opt/tokamak...")
+        if OPT_DIR.exists():
+            OPT_DIR.rename(OPT_OLD)
+        try:
+            OPT_NEW.rename(OPT_DIR)
+        except OSError as exc:
+            if OPT_OLD.exists() and not OPT_DIR.exists():
+                OPT_OLD.rename(OPT_DIR)
+            die(f"Atomic swap failed (rolled back): {exc}")
+        shutil.rmtree(OPT_OLD, ignore_errors=True)
+
+        DESKTOP_ENTRY.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(desktop_src, DESKTOP_ENTRY)
+        os.chmod(DESKTOP_ENTRY, 0o644)
+        os.chown(DESKTOP_ENTRY, 0, 0)
+        apply_selinux_labels()
+
+        ok("Installed /opt/tokamak and /usr/share/wayland-sessions/tokamak.desktop.")
+        return 0
+
+
+def run_privileged_self(job: dict) -> int:
+    py_path = os.environ.get("TOKAMAK_PY_PATH") or os.path.abspath(sys.argv[0])
+    with tempfile.NamedTemporaryFile("w", prefix="tokamak-job.", suffix=".json", delete=False, encoding="utf-8") as tf:
+        json.dump(job, tf)
+        job_path = tf.name
+    try:
+        cmd = [sys.executable, py_path, "--internal-privileged-apply", job_path]
+        if os.geteuid() == 0:
+            return subprocess.run(cmd).returncode
+        if (sys.stdin.isatty() or sys.stdout.isatty()) and shutil.which("sudo"):
+            rc = subprocess.run(["sudo", *cmd]).returncode
+            if rc == 0:
+                return 0
+            if shutil.which("pkexec"):
+                return subprocess.run(["pkexec", *cmd]).returncode
+            return rc
+        if shutil.which("pkexec"):
+            return subprocess.run(["pkexec", *cmd]).returncode
+        if shutil.which("sudo"):
+            return subprocess.run(["sudo", *cmd]).returncode
+        die("Neither sudo nor pkexec is available.")
+        return 1
+    finally:
+        Path(job_path).unlink(missing_ok=True)
+
+
+# --- User-facing commands: timer, check, verify, report, uninstall ------------
+
+def reconstruct_self_script(dst: Path) -> None:
+    self_src = os.environ.get("TOKAMAK_SELF_PATH", "")
+    if self_src and os.path.isfile(self_src) and not self_src.startswith("/dev/fd/"):
+        shutil.copy2(os.path.realpath(self_src), dst)
+        os.chmod(dst, 0o755)
+        return
+    py_path = os.environ.get("TOKAMAK_PY_PATH", "")
+    if py_path and os.path.isfile(py_path):
+        body = Path(py_path).read_text(encoding="utf-8")
+        wrapper = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "command -v python3 >/dev/null 2>&1 || { printf '\\033[1;31m[ERR]\\033[0m Required command not found: python3\\n' >&2; exit 1; }\n"
+            '_TOKAMAK_SELF="${BASH_SOURCE[0]:-}"\n'
+            '_TOKAMAK_PY="$(mktemp /tmp/tokamak-session.XXXXXX.py)"\n'
+            'trap \'rm -f "$_TOKAMAK_PY"\' EXIT\n'
+            "cat <<'__TOKAMAK_PY__' > \"$_TOKAMAK_PY\"\n"
+            f"{body}"
+            f"{'' if body.endswith(chr(10)) else chr(10)}"
+            "__TOKAMAK_PY__\n"
+            'TOKAMAK_SELF_PATH="$_TOKAMAK_SELF" TOKAMAK_PY_PATH="$_TOKAMAK_PY" python3 "$_TOKAMAK_PY" "$@"\n'
+        )
+        dst.write_text(wrapper, encoding="utf-8")
+        os.chmod(dst, 0o755)
+        return
+    with urllib.request.urlopen(RAW_INSTALL_URL, timeout=20) as resp:
+        dst.write_bytes(resp.read())
+    os.chmod(dst, 0o755)
+
+
+def cmd_enable_timer() -> int:
+    if not shutil.which("systemctl"):
+        die("systemctl is required for --enable-auto-check.")
+    paths = user_paths()
+    paths["data"].mkdir(parents=True, exist_ok=True)
+    paths["systemd_user"].mkdir(parents=True, exist_ok=True)
+    paths["cache"].mkdir(parents=True, exist_ok=True)
+
+    installed_script = paths["data"] / "install.sh"
+    reconstruct_self_script(installed_script)
+
+    (paths["systemd_user"] / f"{TIMER_NAME}.service").write_text(
+        f"""[Unit]
+Description=Check for new Tokamak desktop builds
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={installed_script} --check --notify
+""",
+        encoding="utf-8",
+    )
+    (paths["systemd_user"] / f"{TIMER_NAME}.timer").write_text(
+        """[Unit]
+Description=Periodically check for new Tokamak desktop builds
+
+[Timer]
+OnStartupSec=2min
+OnUnitActiveSec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+""",
+        encoding="utf-8",
+    )
+    run_cmd(["systemctl", "--user", "daemon-reload"], check=True)
+    run_cmd(["systemctl", "--user", "enable", "--now", f"{TIMER_NAME}.timer"], check=True)
+    ok(f"Enabled {TIMER_NAME}.timer (checks 2 min after login and every 6 hours).")
+    log(f"Notifications only (no background downloads). Run '{installed_script} --update' when notified.")
+    return 0
+
+
+def cmd_disable_timer() -> int:
+    paths = user_paths()
+    if shutil.which("systemctl"):
+        run_cmd(["systemctl", "--user", "disable", "--now", f"{TIMER_NAME}.timer"])
+    (paths["systemd_user"] / f"{TIMER_NAME}.service").unlink(missing_ok=True)
+    (paths["systemd_user"] / f"{TIMER_NAME}.timer").unlink(missing_ok=True)
+    shutil.rmtree(paths["data"], ignore_errors=True)
+    if shutil.which("systemctl"):
+        run_cmd(["systemctl", "--user", "daemon-reload"])
+    ok(f"Disabled and removed {TIMER_NAME}.timer.")
+    return 0
+
+
+def cmd_check(notify: bool) -> int:
+    meta = fetch_remote_meta()
+    state = read_state_file()
+    log(
+        f"Latest upstream build: {meta['version']} "
+        f"(built {meta['built']}, {meta['fixes_in']} fixes, ~{meta['raw_mb']} MB .raw)"
+    )
+    log(f"Latest .raw SHA-256:   {meta['sha256']}")
+
+    if not OPT_DIR.is_dir():
+        log("Status: Tokamak is not installed yet.")
+        return 0
+
+    local_sha = state.get("sha256", "")
+    if local_sha and local_sha == meta["sha256"]:
+        ok(f"Up to date (installed {state.get('version', '?')}, built {state.get('built', '?')}).")
+        return 0
+
+    if local_sha:
+        warn(
+            f"Tokamak update available: {meta['version']} (built {meta['built']}, {meta['fixes_in']} fixes, "
+            f"~{meta['raw_mb']} MB). Previously: {state.get('version', '?')} ({state.get('built', '?')})."
+        )
+    else:
+        warn(
+            f"Tokamak build {meta['version']} is available (~{meta['raw_mb']} MB, built {meta['built']}, "
+            f"{meta['fixes_in']} fixes). Installed copy has no recorded checksum yet."
+        )
+    log("To update: install.sh --update")
+
+    if notify and shutil.which("notify-send"):
+        paths = user_paths()
+        paths["cache"].mkdir(parents=True, exist_ok=True)
+        notified = paths["cache"] / "last-notified-sha256"
+        last = notified.read_text(encoding="utf-8").strip() if notified.is_file() else ""
+        if last != meta["sha256"]:
+            run_cmd([
+                "notify-send", "-a", "Tokamak Session", "-i", "system-software-update",
+                f"Tokamak update available ({meta['version']})",
+                f"Built {meta['built']} · {meta['fixes_in']} fixes · ~{meta['raw_mb']} MB\n"
+                f"Run: {paths['data'] / 'install.sh'} --update",
+            ])
+            notified.write_text(meta["sha256"] + "\n", encoding="utf-8")
+    return 0
+
+
+def cmd_verify() -> int:
+    vfail = False
+    host = detect_host()
+    paths = user_paths()
+    log("Verifying Tokamak installation...")
+
+    if not OPT_DIR.is_dir():
+        warn("/opt/tokamak is not installed.")
+        return 1
+    ok("/opt/tokamak exists")
+
+    state = read_state_file()
+    if state:
+        log("Installed build state:")
+        for k, v in state.items():
+            print(f"    {k}={v}")
+    else:
+        warn("No .tokamak-session-state found (run --update or reinstall to record checksum).")
+
+    compat = read_compat_manifest()
+    mode = compat.get("mode", "native")
+    log(f"Compatibility mode: {mode}")
+
+    if DESKTOP_ENTRY.is_file() and "Exec=/opt/tokamak/libexec/tokamak-session" in DESKTOP_ENTRY.read_text(encoding="utf-8", errors="replace"):
+        ok(str(DESKTOP_ENTRY))
+    else:
+        warn(f"Missing or unexpected {DESKTOP_ENTRY}")
+        vfail = True
+
+    sess = OPT_DIR / "libexec/tokamak-session"
+    if sess.is_file() and os.access(sess, os.X_OK):
+        ok(f"{sess} is executable")
+        stxt = sess.read_text(encoding="utf-8", errors="replace")
+        m_db = re.search(r"(/\S*plasma-dbus-run-session-if-needed)", stxt)
+        if m_db and os.access(m_db.group(1), os.X_OK):
+            ok(f"Session D-Bus helper exists: {m_db.group(1)}")
+        else:
+            warn(f"Missing session D-Bus helper referenced by tokamak-session: {m_db.group(1) if m_db else 'unknown'}")
+            vfail = True
+
+        if mode == "isolated-qt":
+            if (OPT_DIR / "lib/qt6/plugins/platforms/libqwayland.so").exists():
+                ok("Isolated Qt 6 Wayland platform plugin present (/opt/tokamak/lib/qt6/plugins/platforms/libqwayland.so)")
+            else:
+                warn("Missing isolated Qt 6 plugins (/opt/tokamak/lib/qt6/plugins/platforms/libqwayland.so)")
+                vfail = True
+        else:
+            if host["qt_plugins"] and host["qt_plugins"] != "/usr/lib/qt6/plugins" and host["qt_plugins"] not in stxt:
+                warn(f"tokamak-session does not include host Qt plugins dir ({host['qt_plugins']})")
+                vfail = True
+            if host["qt_qml"] and host["qt_qml"] != "/usr/lib/qt6/qml" and host["qt_qml"] not in stxt:
+                warn(f"tokamak-session does not include host Qt QML dir ({host['qt_qml']})")
+                vfail = True
+    else:
+        warn(f"{sess} is missing or not executable")
+        vfail = True
+
+    tk_req = inspect_tokamak_requirements(OPT_DIR)
+    if tk_req["has_style"]:
+        ok("Tokamak Union style present (/opt/tokamak/share/union/styles/tokamak)")
+    else:
+        warn("Tokamak Union style missing (/opt/tokamak/share/union/styles/tokamak)")
+        vfail = True
+
+    expected_mode, reason = decide_compat_mode(host, tk_req)
+    if expected_mode == "native":
+        ok(f"Qt ABI match: Tokamak {tk_req['qt_ver']} ({tk_req['qt_priv_abi']}) == Host {host['qt_ver']} ({host['qt_priv_abi']})")
+    elif mode == "isolated-qt" and compat.get("qt_ver") == tk_req["qt_ver"]:
+        ok(f"Isolated Qt 6 runtime active for {tk_req['qt_ver']} ({reason})")
+    else:
+        warn(f"Qt ABI mismatch ({reason}) and no matching isolated Qt 6 runtime is installed.")
+        vfail = True
+
+    log("Checking core binary, QML, and Wayland plugin links...")
+    qt_plugs = str(OPT_DIR / "lib/qt6/plugins") if mode == "isolated-qt" else host["qt_plugins"]
+    lres = check_links(OPT_DIR, str(OPT_DIR / "lib"), qt_plugins_dir=qt_plugs, pkg_manager=host["pkg_manager"])
+    if not lres["ok"]:
+        vfail = True
+
+    log("Checking user-space theme assets and overrides...")
+    ud = paths["user_data"]
+    for asset in (ud / "icons/tokamak", ud / "plasma/desktoptheme/union", ud / "union/styles/tokamak"):
+        if asset.exists():
+            ok(str(asset))
+        else:
+            warn(f"Missing user asset (skipped with --no-user-assets): {asset}")
+
+    if any((ud / "color-schemes").glob("Tokamak*.colors")):
+        ok(f"{ud}/color-schemes/Tokamak*.colors")
+    else:
+        warn(f"Missing Tokamak color schemes in {ud}/color-schemes/")
+
+    if any((ud / "plasma/look-and-feel").glob("org.kde.tokamak*.desktop")):
+        ok(f"{ud}/plasma/look-and-feel/org.kde.tokamak*.desktop")
+    else:
+        warn(f"Missing Tokamak Look-and-Feel packages in {ud}/plasma/look-and-feel/")
+
+    if (ud / "plasma/shells/org.kde.plasma.desktop").is_dir():
+        warn(f"Shadowing shell override detected: {ud}/plasma/shells/org.kde.plasma.desktop")
+        warn("This can override Tokamak's Panel.qml and break fullscreen panel hiding.")
+    else:
+        ok(f"No shadowing shell override in {ud}/plasma/shells/")
+
+    if os.environ.get("TOKAMAK") == "1":
+        log("Live Tokamak session detected; checking running processes...")
+        for proc in ("kwin_wayland", "plasmashell"):
+            cp = run_cmd(["pidof", proc])
+            pid = cp.stdout.strip().split()[0] if cp.returncode == 0 and cp.stdout.strip() else ""
+            if pid:
+                try:
+                    exe = os.readlink(f"/proc/{pid}/exe")
+                    if exe.startswith("/opt/tokamak/"):
+                        ok(f"{proc} running from {exe}")
+                    else:
+                        warn(f"{proc} running from {exe} (expected /opt/tokamak/...)")
+                        vfail = True
+                except OSError:
+                    pass
+
+    if shutil.which("systemctl"):
+        if run_cmd(["systemctl", "--user", "is-enabled", f"{TIMER_NAME}.timer"]).returncode == 0:
+            ok("Update-check timer: enabled")
+        else:
+            log("Update-check timer: disabled (enable with --enable-auto-check)")
+
+    if not vfail:
+        ok("Verification passed.")
+        return 0
+    warn("Verification found one or more issues above.")
+    return 1
+
+
+def redact_text(text: str, home: str, user: str) -> str:
+    if home:
+        text = text.replace(home, "~")
+    if user:
+        text = text.replace(f"/home/{user}", "~")
+        text = text.replace(f"user/{user}", "user/<user>")
+        text = text.replace(f"User={user}", "User=<user>")
+        text = text.replace(f"for {user}", "for <user>")
+    return text
+
+
+def cmd_report() -> int:
+    host = detect_host()
+    paths = user_paths()
+    state = read_state_file()
+    compat = read_compat_manifest()
+    out: list[str] = []
+
+    out += ["## tokamak-session debug report", "", "### System", "```text"]
+    for k in ("PRETTY_NAME", "ID", "VERSION_ID"):
+        if k in host["os_release"]:
+            out.append(f"{k}={host['os_release'][k]}")
+    out += [
+        f"kernel={host['kernel']}",
+        f"arch={host['arch']}",
+        f"erofs={host['erofs']}",
+        f"readonly_usr={'yes' if host['readonly_usr'] else 'no'}",
+        f"session_type={os.environ.get('XDG_SESSION_TYPE', 'unknown')}",
+        f"desktop_session={os.environ.get('DESKTOP_SESSION', 'unknown')}",
+        f"locale={os.environ.get('LC_ALL') or os.environ.get('LANG') or 'unset'}",
+        f"selinux={host['selinux']}",
+        f"TOKAMAK={os.environ.get('TOKAMAK', '0')}",
+        f"host_glibc={host['glibc'] or 'unknown'}",
+        f"host_glibcxx={host['glibcxx'] or 'unknown'}",
+        f"host_libdir={host['libdir']}",
+        f"host_qt={host['qt_ver'] or 'unknown'}",
+        f"host_qt_priv_abi={host['qt_priv_abi'] or 'unknown'}",
+        f"host_qt_plugins={host['qt_plugins'] or 'MISSING'}",
+        f"host_qt_qml={host['qt_qml'] or 'MISSING'}",
+        f"plasma_dbus_helper={host['plasma_dbus_helper'] or 'MISSING'}",
+        f"qdbus_bin={host['qdbus_bin'] or 'MISSING'}",
+        "```", "",
+    ]
+
+    out += ["### Tokamak Install", "```text"]
+    if OPT_DIR.is_dir():
+        tk_req = inspect_tokamak_requirements(OPT_DIR)
+        out.append("opt_tokamak=present")
+        if state:
+            out.append("--- .tokamak-session-state ---")
+            for k, v in state.items():
+                out.append(f"{k}={v}")
+        else:
+            out.append("state_file=missing")
+        out += [
+            f"compat_mode={compat.get('mode', 'native')}",
+            f"compat_shims_count={len(compat.get('shims', {}))}",
+            f"compat_aliases={','.join(sorted(compat.get('aliases', {}).keys())) or 'none'}",
+            f"compat_qt6_tree={'present' if (OPT_DIR / 'lib/qt6').is_dir() else 'none'}",
+            f"tokamak_qt={tk_req['qt_ver'] or 'unknown'}",
+            f"tokamak_qt_priv_abi={tk_req['qt_priv_abi'] or 'unknown'}",
+            f"tokamak_min_glibc={tk_req['min_glibc'] or 'unknown'}",
+            f"tokamak_min_glibcxx={tk_req['min_glibcxx'] or 'unknown'}",
+            f"tokamak_style={'present' if tk_req['has_style'] else 'missing'}",
+        ]
+        sess = OPT_DIR / "libexec/tokamak-session"
+        if sess.is_file():
+            stxt = sess.read_text(encoding="utf-8", errors="replace")
+            m_db = re.search(r"(/\S*plasma-dbus-run-session-if-needed)", stxt)
+            out.append(f"tokamak_session_helper={m_db.group(1) if m_db else 'none'}")
+            for line in stxt.splitlines():
+                if line.startswith(("export QT_PLUGIN_PATH=", "export QML_IMPORT_PATH=")):
+                    out.append(f"tokamak_session_{line.split()[1].split('=')[0].lower()}={line}")
+        if host["selinux"] not in ("Disabled", "unavailable") and shutil.which("ls"):
+            cp_z = run_cmd(["ls", "-Zd", str(OPT_DIR), str(sess), str(OPT_DIR / "lib"), str(DESKTOP_ENTRY)])
+            if cp_z.stdout.strip():
+                out.append("--- SELinux contexts ---")
+                out.extend(cp_z.stdout.strip().splitlines())
+    else:
+        out.append("opt_tokamak=missing")
+    out += [
+        f"pending_new={'yes' if OPT_NEW.is_dir() else 'no'}",
+        f"pending_old={'yes' if OPT_OLD.is_dir() else 'no'}",
+    ]
+    if DESKTOP_ENTRY.is_file():
+        ex = next((l for l in DESKTOP_ENTRY.read_text(encoding="utf-8", errors="replace").splitlines() if l.startswith("Exec=")), "")
+        out.append(f"desktop_entry=present ({ex})")
+    else:
+        out.append("desktop_entry=missing")
+    out.append(f"shadow_shell_override={'YES_WARNING' if (paths['user_data'] / 'plasma/shells/org.kde.plasma.desktop').is_dir() else 'no'}")
+    out += ["```", ""]
+
+    out += ["### Tools", "```text"]
+    for t in ("bash", "python3", "curl", "losetup", "mount", "ldd", "systemd-run", "loginctl", "runuser", "qdbus6", "qdbus-qt6", "notify-send", "restorecon", "chcon", "sudo", "pkexec", "kreadconfig6"):
+        out.append(f"{t}={'ok' if shutil.which(t) else 'MISSING'}")
+    out += ["```", ""]
+
+    out += ["### Relevant Config (safe keys only)", "```text"]
+    if shutil.which("kreadconfig6"):
+        keys = (
+            ("kdeglobals", "KDE", "widgetStyle", "widgetStyle"),
+            ("kdeglobals", "KDE", "unionStyle", "unionStyle"),
+            ("kdeglobals", "General", "ColorScheme", "ColorScheme"),
+            ("kdeglobals", "General", "accentColorFromWallpaper", "accentColorFromWallpaper"),
+            ("kdeglobals", "Icons", "Theme", "Icons.Theme"),
+            ("plasmarc", "Theme", "name", "plasmarc.Theme"),
+            ("kwinrc", "org.kde.kdecoration2", "library", "kdecoration2.library"),
+            ("kwinrc", "Plugins", "morphEnabled", "Plugins.morphEnabled"),
+            ("kwinrc", "ScreenEdges", "RemainActiveOnFullscreen", "ScreenEdges.RemainActiveOnFullscreen"),
+            ("kwinrc", "TabBox", "LayoutName", "TabBox.LayoutName"),
+        )
+        for cfg, grp, key, label in keys:
+            val = run_cmd(["kreadconfig6", "--file", cfg, "--group", grp, "--key", key]).stdout.strip()
+            out.append(f"{label}={val}")
+    else:
+        out.append("kreadconfig6=missing")
+    if shutil.which("systemctl"):
+        cp_t = run_cmd(["systemctl", "--user", "is-enabled", f"{TIMER_NAME}.timer"])
+        out.append(f"update_timer={cp_t.stdout.strip() if cp_t.returncode == 0 else 'disabled'}")
+    out += ["```", ""]
+
+    out += ["### Link Check", "```text"]
+    if OPT_DIR.is_dir() and shutil.which("ldd"):
+        qt_plugs = str(OPT_DIR / "lib/qt6/plugins") if compat.get("mode") == "isolated-qt" else host["qt_plugins"]
+        lres = check_links(OPT_DIR, str(OPT_DIR / "lib"), qt_plugins_dir=qt_plugs, print_ok=False, print_hints=False, max_undef=8)
+        out.extend(lres["lines"])
+    else:
+        out.append("skipped (missing /opt/tokamak or ldd)")
+    out += ["```", ""]
+
+    out += ["### Recent Logs", "```text"]
+    if SWAP_LOG.is_file() and os.access(SWAP_LOG, os.R_OK):
+        out.append(f"--- {SWAP_LOG} (tail 30) ---")
+        out.extend(SWAP_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-30:])
+    else:
+        out.append(f"--- {SWAP_LOG}: not present ---")
+    if shutil.which("journalctl"):
+        out.append(f"--- {TIMER_NAME}.service (tail 15) ---")
+        cp_j = run_cmd(["journalctl", "--user", "-u", f"{TIMER_NAME}.service", "-n", "15", "--no-pager"])
+        out.append(cp_j.stdout.strip() or "(empty)")
+        out.append("--- Plasma session loader/startup errors (tail 20) ---")
+        cp_p = run_cmd([
+            "journalctl", "--user",
+            "-u", "plasma-kwin_wayland.service",
+            "-u", "plasma-plasmashell.service",
+            "-u", "plasma-kded6.service",
+            "-u", "plasma-ksmserver.service",
+            "-g", "shared libraries|platform plugin|undefined symbol|Failed to start|Main process exited|Cannot mix|tokamak-session",
+            "-n", "20", "--no-pager",
+        ])
+        out.append(cp_p.stdout.strip() or "(none)")
+    out.append("```")
+
+    user = pwd.getpwuid(os.getuid()).pw_name
+    print(redact_text("\n".join(out) + "\n", str(paths["home"]), user), end="")
+    return 0
+
+
+def find_default_image(home: Path) -> Path:
+    dl = home / "Downloads"
+    matches = sorted(list(dl.glob("tokamak*.raw")) + list(dl.glob("tokamak*.iso")))
+    if not matches:
+        die("No Tokamak .raw or .iso found in ~/Downloads/. Run with --update or pass a path.")
+    if len(matches) > 1:
+        die("Multiple Tokamak files found in ~/Downloads/. Please pass one path explicitly.")
+    return matches[0]
+
+
+def detect_session_id(target_user: str) -> str:
+    sid = os.environ.get("XDG_SESSION_ID", "")
+    if sid:
+        return sid
+    cp = run_cmd(["loginctl", "list-sessions", "--no-legend"])
+    for line in cp.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] == target_user and (len(parts) < 5 or parts[4] != "closing"):
+            return parts[0]
+    return ""
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="install.sh",
+        description="Install, verify, and update /opt/tokamak alongside stock KDE Plasma without touching /usr.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  ./install.sh --update                              Download & install latest .raw (~545 MB; Arch-compatible hosts)
+  ./install.sh ~/Downloads/tokamak-kde-linux_*.iso   Install from full ISO (also builds isolated Qt 6 compat for Fedora/non-Arch)
+  ./install.sh --verify                              Verify installed session, ABI, and shared-library links
+  ./install.sh --report > tokamak-report.md          Generate a redacted Markdown debug report""",
+    )
+    p.add_argument("path", nargs="?", default="", help="Path to a Tokamak .raw or .iso (defaults to single match in ~/Downloads/)")
+    p.add_argument("--check", action="store_true", help="Check upstream download.json and .raw.sha256 (read-only)")
+    p.add_argument("--update", action="store_true", help="Download latest tokamak_<version>.raw (~545 MB) and install/stage")
+    p.add_argument("--verify", action="store_true", help="Verify /opt/tokamak, desktop entry, ABI, links, assets, and overrides")
+    p.add_argument("--report", action="store_true", help="Print a redacted Markdown debug report to stdout")
+    p.add_argument("--enable-auto-check", action="store_true", help="Enable notify-only systemd user timer (default OFF; every 6h)")
+    p.add_argument("--disable-auto-check", action="store_true", help="Disable and remove the update-check timer")
+    p.add_argument("--dry-run", action="store_true", help="Inspect image, check ABI/shims/links without modifying /opt/tokamak")
+    p.add_argument("--force", action="store_true", help="Reinstall even if up to date, or override ABI/safety gates")
+    p.add_argument("--no-user-assets", action="store_true", help="Skip copying theme assets into ~/.local/share/")
+    p.add_argument("--stage-logout", action="store_true", help="Inside Tokamak: stage update, log out now, swap on exit")
+    p.add_argument("--stage-on-logout", action="store_true", help="Inside Tokamak: stage update and swap on next logout")
+    p.add_argument("--notify", action="store_true", help="With --check: send desktop notification when an update is ready")
+    p.add_argument("--internal-privileged-apply", metavar="JOB_JSON", help=argparse.SUPPRESS)
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if args.internal_privileged_apply:
+        return privileged_apply(Path(args.internal_privileged_apply))
+
+    if args.enable_auto_check:
+        return cmd_enable_timer()
+    if args.disable_auto_check:
+        return cmd_disable_timer()
+    if args.verify:
+        return cmd_verify()
+    if args.report:
+        return cmd_report()
+    if args.check:
+        return cmd_check(args.notify)
+
+    paths = user_paths()
+    host = detect_host()
+
+    # Early unprivileged host checks before downloading 545 MB
+    if host["arch"] != "x86_64":
+        die(f"Unsupported architecture '{host['arch']}'. Tokamak builds are x86_64 only.")
+    if host["erofs"] == "missing":
+        die("Kernel EROFS support is missing (neither built-in nor loadable module).")
+    if not args.dry_run and host["readonly_usr"] and not args.force:
+        die(
+            "Detected a read-only /usr (immutable/ostree distro). "
+            "Installing /usr/share/wayland-sessions/tokamak.desktop requires a writable /usr."
+        )
+
+    meta: dict[str, str] = {"version": "", "built": "", "fixes_in": "", "sha256": "", "source": ""}
+    if args.update:
+        # Fail fast before downloading 545 MB if host needs isolated-qt and has no saved compat runtime
+        if (
+            not args.force
+            and not args.dry_run
+            and host["qt_priv_abi"]
+            and host["qt_priv_abi"] != "Qt_6_PRIVATE_API"
+            and not read_compat_manifest().get("has_qt6_tree")
+        ):
+            die(
+                f"Host Qt 6 private ABI ({host['qt_priv_abi']}) differs from Tokamak's (Qt_6_PRIVATE_API).\n"
+                "  Standalone --update (~545 MB .raw) needs a one-time full ISO install first so install.sh\n"
+                "  can isolate the matching Qt 6 runtime inside /opt/tokamak/.\n"
+                "  Download the ISO from https://nicco.love/tokamak/#desktop and run:\n"
+                "    ./install.sh /path/to/tokamak-kde-linux_*.iso\n"
+                "  After that, future './install.sh --update' runs will reuse it automatically."
+            )
+
+        remote = fetch_remote_meta()
+        meta = {
+            "version": remote["version"],
+            "built": remote["built"],
+            "fixes_in": remote["fixes_in"],
+            "sha256": remote["sha256"],
+            "source": "raw",
+        }
+        log(
+            f"Latest upstream build: {remote['version']} "
+            f"(built {remote['built']}, {remote['fixes_in']} fixes, ~{remote['raw_mb']} MB .raw)"
+        )
+        local_sha = read_state_file().get("sha256", "")
+        if not args.force and not args.dry_run and local_sha and local_sha == remote["sha256"]:
+            ok(f"Already up to date ({remote['version']}, built {remote['built']}). Use --force to reinstall.")
+            return 0
+        image_path = download_raw(remote, paths["cache"])
+    else:
+        image_path = Path(args.path) if args.path else find_default_image(paths["home"])
+        if not image_path.is_file():
+            die(f"File not found: {image_path}")
+        image_path = image_path.resolve()
+
+    img_type = identify_image(image_path)
+    if not meta["source"]:
+        meta["source"] = img_type
+
+    live_session = (os.environ.get("TOKAMAK") == "1") and not args.dry_run
+    stage_mode = "logout" if args.stage_logout else ("on-logout" if args.stage_on_logout else "")
+    session_id = ""
+    target_user = pwd.getpwuid(os.getuid()).pw_name
+
+    if live_session:
+        warn("You are currently logged into the Tokamak session.")
+        if not stage_mode:
+            if has_tty():
+                print("\nHow would you like to apply this update safely?")
+                print("  1) Stage now, log out immediately, and swap automatically (returns to login screen)")
+                print("  2) Stage now and swap automatically the next time you log out")
+                print("  3) Cancel (keep any downloaded file in cache)")
+                choice = prompt_tty("Choose [1/2/3]: ")
+                if choice == "1":
+                    stage_mode = "logout"
+                elif choice == "2":
+                    stage_mode = "on-logout"
+                else:
+                    log("Cancelled. Log out to 'Plasma (Wayland)' and re-run install.sh when ready.")
+                    return 0
+            else:
+                warn("Refusing to overwrite /opt/tokamak inside a live Tokamak session.")
+                warn("Log out to 'Plasma (Wayland)', or re-run with --stage-logout / --stage-on-logout.")
+                return 1
+
+        for req in ("systemd-run", "loginctl"):
+            if not shutil.which(req):
+                die(f"{req} is required for staged logout updates.")
+        session_id = detect_session_id(target_user)
+        if not session_id:
+            die("Could not determine your current loginctl session ID.")
+
+    job = {
+        "image_path": str(image_path),
+        "img_type": img_type,
+        "meta": meta,
+        "dry_run": args.dry_run,
+        "force": args.force,
+        "live_session": live_session,
+        "copy_user_assets": not args.no_user_assets,
+        "session_id": session_id,
+        "target_user": target_user,
+        "user_data": str(paths["user_data"]),
+        "user_home": str(paths["home"]),
+    }
+
+    log("Mounting image and running compatibility checks (requires root once)...")
+    rc = run_privileged_self(job)
+    if rc != 0:
+        return rc
+    if args.dry_run:
+        return 0
+
+    if live_session:
+        if stage_mode == "logout":
+            log("Logging out now. Swap finishes in ~1 second once the session closes — log right back into Tokamak.")
+            time.sleep(1)
+            qdbus = host["qdbus_bin"]
+            if qdbus and run_cmd([qdbus, "org.kde.Shutdown", "/Shutdown", "org.kde.Shutdown.logout"]).returncode == 0:
+                return 0
+            run_cmd(["loginctl", "terminate-session", session_id])
+            return 0
+        ok("Armed! When you log out, /opt/tokamak will swap atomically (~1 second).")
+        return 0
+
+    if not args.no_user_assets and OPT_DIR.is_dir():
+        log(f"Copying user-space theme assets to {paths['user_data']}/...")
+        copy_user_assets(OPT_DIR, paths["user_data"], paths["home"])
+
+    if (
+        has_tty()
+        and shutil.which("systemctl")
+        and run_cmd(["systemctl", "--user", "is-enabled", f"{TIMER_NAME}.timer"]).returncode != 0
+    ):
+        ans = prompt_tty("\nEnable notify-only background update checks (login + every 6h, default No)? [y/N] ")
+        if ans.lower() == "y":
+            cmd_enable_timer()
+
+    print(
+        """
 Done! Next steps:
   1. Log out (no reboot required).
   2. Pick "Tokamak" on the login screen instead of "Plasma (Wayland)".
@@ -1208,5 +2418,13 @@ Verify install:  install.sh --verify
 Debug report:    install.sh --report
 Update (~545MB): install.sh --update
 Update timer:    install.sh --enable-auto-check / --disable-auto-check
-Uninstall:       uninstall.sh
-EOF
+Uninstall:       uninstall.sh"""
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+__TOKAMAK_PY__
+
+TOKAMAK_SELF_PATH="$_TOKAMAK_SELF" TOKAMAK_PY_PATH="$_TOKAMAK_PY" python3 "$_TOKAMAK_PY" "$@"

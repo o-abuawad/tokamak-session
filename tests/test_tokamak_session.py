@@ -1,0 +1,272 @@
+import os
+import subprocess
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+INSTALL_SH = REPO_ROOT / "install.sh"
+
+
+def load_install_module() -> types.ModuleType:
+    """Extract and execute the embedded Python core directly from install.sh."""
+    src = INSTALL_SH.read_text(encoding="utf-8")
+    start_marker = "cat <<'__TOKAMAK_PY__' > \"$_TOKAMAK_PY\"\n"
+    end_marker = "\n__TOKAMAK_PY__\n"
+    start = src.index(start_marker) + len(start_marker)
+    end = src.index(end_marker, start)
+    py_code = src[start:end]
+
+    mod = types.ModuleType("tokamak_install")
+    mod.__file__ = str(INSTALL_SH)
+    exec(compile(py_code, str(INSTALL_SH), "exec"), mod.__dict__)
+    return mod
+
+
+tk = load_install_module()
+
+SAMPLE_TOKAMAK_SESSION = """#!/bin/bash
+P=/opt/tokamak
+export TOKAMAK=1
+export QT_PLUGIN_PATH=$P/lib/plugins:$P/lib/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}
+export QML_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml${QML_IMPORT_PATH:+:$QML_IMPORT_PATH}
+export QML2_IMPORT_PATH=$QML_IMPORT_PATH
+exec "$P/libexec/tokamak-wait" 2 /usr/lib/plasma-dbus-run-session-if-needed "$P/bin/startplasma-wayland" "$0" --cleanup "${installed[@]}"
+"""
+
+SAMPLE_RESTORE_SERVICE = """[Unit]
+Description=Restore Plasma Session
+[Service]
+ExecStart=-/usr/lib/qt6/bin/qdbus org.kde.ksmserver /KSMServer org.kde.KSMServerInterface.restoreSession
+"""
+
+
+class TestTokamakSession(unittest.TestCase):
+    def test_parse_ver_tuple(self):
+        self.assertGreater(tk.parse_ver_tuple("2.43"), tk.parse_ver_tuple("2.39"))
+        self.assertGreater(tk.parse_ver_tuple("3.4.36"), tk.parse_ver_tuple("3.4.9"))
+        self.assertEqual(tk.parse_ver_tuple("6.12.1"), (6, 12, 1))
+        self.assertEqual(tk.parse_ver_tuple(""), ())
+
+    def test_read_elf_abi_on_host_if_present(self):
+        qt_core = Path("/opt/tokamak/lib/libQt6Core.so.6")
+        if qt_core.exists():
+            abi = tk.read_elf_abi(qt_core)
+            self.assertTrue(abi["valid"])
+            self.assertEqual(abi["machine"], 62)  # EM_X86_64
+            self.assertEqual(tk.extract_qt_priv_abi(abi["verdef"]), "Qt_6_PRIVATE_API")
+            self.assertIn("libc.so.6", abi["needed"])
+
+    def test_decide_compat_mode_matrix(self):
+        tk_req = {"qt_ver": "6.12.1", "qt_priv_abi": "Qt_6_PRIVATE_API"}
+
+        # Arch / CachyOS
+        mode, _ = tk.decide_compat_mode({"qt_ver": "6.12.1", "qt_priv_abi": "Qt_6_PRIVATE_API"}, tk_req)
+        self.assertEqual(mode, "native")
+
+        # Fedora 45: same Qt version, different PRIVATE_API tag
+        mode, reason = tk.decide_compat_mode({"qt_ver": "6.12.1", "qt_priv_abi": "Qt_6.12_PRIVATE_API"}, tk_req)
+        self.assertEqual(mode, "isolated-qt")
+        self.assertIn("Qt_6.12_PRIVATE_API", reason)
+
+        # Older Qt version (e.g. Fedora 44 / Debian)
+        mode, reason = tk.decide_compat_mode({"qt_ver": "6.10.2", "qt_priv_abi": "Qt_6_PRIVATE_API"}, tk_req)
+        self.assertEqual(mode, "isolated-qt")
+        self.assertIn("6.10.2", reason)
+
+    def test_core_system_lib_blocklist(self):
+        for blocked in (
+            "libc.so.6", "libstdc++.so.6", "libGL.so.1", "libEGL.so.1",
+            "libwayland-client.so.0", "libxcb.so.1", "libdbus-1.so.3",
+            "libsystemd.so.0", "libpipewire-0.3.so.0", "libpulse.so.0",
+        ):
+            self.assertTrue(tk.is_core_system_lib(blocked), f"should block {blocked}")
+
+        for allowed in (
+            "libmd4c.so.0", "libdisplay-info.so.4", "libQt6OpenGL.so.6",
+            "libKWaylandClient.so.6", "libKF6ConfigWidgets.so.6",
+            "libjpeg.so.8", "libicui18n.so.78", "libssl.so.4",
+        ):
+            self.assertFalse(tk.is_core_system_lib(allowed), f"should allow {allowed}")
+
+    def test_resolve_lib_in_root_confinement(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = root / "base"
+            (base / "usr/lib").mkdir(parents=True)
+            real_md4c = base / "usr/lib/libmd4c.so.0.6.0"
+            real_md4c.write_bytes(b"elf")
+            (base / "usr/lib/libmd4c.so.0").symlink_to("libmd4c.so.0.6.0")
+            (base / "usr/lib/libabs.so.0").symlink_to("/usr/lib/libmd4c.so.0.6.0")
+
+            toklib = root / "toklib"
+            toklib.mkdir()
+            real_di = toklib / "libdisplay-info.so.0.4.0"
+            real_di.write_bytes(b"elf")
+            (toklib / "libdisplay-info.so.4").symlink_to("libdisplay-info.so.0.4.0")
+            (toklib / "libescape.so.0").symlink_to("/etc/hosts")
+            (toklib / "libloop.so.0").symlink_to("libloop.so.0")
+
+            self.assertEqual(tk.resolve_lib_in_root(base, "libmd4c.so.0", ("usr/lib",)), str(real_md4c.resolve()))
+            self.assertEqual(tk.resolve_lib_in_root(base, "libabs.so.0", ("usr/lib",)), str(real_md4c.resolve()))
+            self.assertEqual(tk.resolve_lib_in_root(toklib, "libdisplay-info.so.4"), str(real_di.resolve()))
+            self.assertEqual(tk.resolve_lib_in_root(toklib, "libescape.so.0"), "")
+            self.assertEqual(tk.resolve_lib_in_root(toklib, "libloop.so.0"), "")
+
+    def test_parse_ldd_output_fedora45_and_capping(self):
+        sample = "\n".join([
+            "/opt/tokamak/bin/kwin_wayland: /lib64/libQt6OpenGL.so.6: version `Qt_6_PRIVATE_API' not found (required by /opt/tokamak/lib/libQt6Quick.so.6)",
+            "/opt/tokamak/bin/kwin_wayland: /opt/tokamak/lib/libQt6WaylandClient.so.6: version `Qt_6.12_PRIVATE_API' not found (required by /lib64/libKWaylandClient.so.6)",
+            "/opt/tokamak/bin/kwin_wayland: /opt/tokamak/lib/libQt6Core.so.6: version `Qt_6.12_PRIVATE_API' not found (required by /lib64/libQt6Xml.so.6)",
+            "\tlibdisplay-info.so.4 => not found",
+            "\tlibmd4c.so.0 => not found",
+            "\tlibbz2.so.1.0 => not found",
+            "undefined symbol: _ZN14KHamburgerMenu24declareEquivalentActionsERK5QListIP7QActionE\t(/opt/tokamak/bin/dolphin)",
+        ] + [f"undefined symbol: sym_{i}, version Qt_6.12_PRIVATE_API\t(/lib64/libQt6OpenGL.so.6)" for i in range(25)])
+
+        parsed = tk.parse_ldd_output(sample, ("/opt/tokamak",))
+        self.assertEqual(parsed["not_found"], ["libbz2.so.1.0", "libdisplay-info.so.4", "libmd4c.so.0"])
+        self.assertEqual(
+            parsed["ver_mismatch_host_libs"],
+            ["libKWaylandClient.so.6", "libQt6OpenGL.so.6", "libQt6Xml.so.6"],
+        )
+        self.assertIn("libQt6OpenGL.so.6", parsed["undef_host_libs"])
+        self.assertIn(
+            ("_ZN14KHamburgerMenu24declareEquivalentActionsERK5QListIP7QActionE", "/opt/tokamak/bin/dolphin"),
+            parsed["undef_internal_syms"],
+        )
+
+        formatted = tk.format_ldd_issues(parsed, max_undef=8)
+        self.assertTrue(any("(+18 more undefined symbol lines)" in l for l in formatted))
+
+    def test_patch_tokamak_session_native_vs_isolated(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Isolated-qt mode (Fedora 45): strips inherited host QT_PLUGIN_PATH/QML_IMPORT_PATH
+            s1 = Path(td) / "isolated"
+            (s1 / "libexec").mkdir(parents=True)
+            (s1 / "lib/systemd/user").mkdir(parents=True)
+            (s1 / "libexec/tokamak-session").write_text(SAMPLE_TOKAMAK_SESSION, encoding="utf-8")
+            (s1 / "lib/systemd/user/plasma-restoresession.service").write_text(SAMPLE_RESTORE_SERVICE, encoding="utf-8")
+
+            fedora_host = {
+                "plasma_dbus_helper": "/usr/libexec/plasma-dbus-run-session-if-needed",
+                "qt_plugins": "/usr/lib64/qt6/plugins",
+                "qt_qml": "/usr/lib64/qt6/qml",
+                "qdbus_bin": "/usr/bin/qdbus-qt6",
+            }
+            tk.patch_tokamak_session_files(s1, fedora_host, "isolated-qt")
+            patched = (s1 / "libexec/tokamak-session").read_text(encoding="utf-8")
+            self.assertIn("/usr/libexec/plasma-dbus-run-session-if-needed", patched)
+            self.assertIn("export QT_PLUGIN_PATH=$P/lib/plugins:$P/lib/qt6/plugins\n", patched)
+            self.assertIn("export QML_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml\n", patched)
+            self.assertNotIn("/usr/lib64/qt6/plugins", patched)
+            self.assertIn("/usr/bin/qdbus-qt6", (s1 / "lib/systemd/user/plasma-restoresession.service").read_text(encoding="utf-8"))
+            self.assertEqual(subprocess.run(["bash", "-n", str(s1 / "libexec/tokamak-session")]).returncode, 0)
+
+            # 2) Native mode on non-Arch host: appends host qt6 plugin & QML paths
+            s2 = Path(td) / "native_nonarch"
+            (s2 / "libexec").mkdir(parents=True)
+            (s2 / "libexec/tokamak-session").write_text(SAMPLE_TOKAMAK_SESSION, encoding="utf-8")
+            tk.patch_tokamak_session_files(s2, fedora_host, "native")
+            patched2 = (s2 / "libexec/tokamak-session").read_text(encoding="utf-8")
+            self.assertIn(":/usr/lib64/qt6/plugins\n", patched2)
+            self.assertIn(":/usr/lib64/qt6/qml\n", patched2)
+            self.assertEqual(subprocess.run(["bash", "-n", str(s2 / "libexec/tokamak-session")]).returncode, 0)
+
+            # 3) Native mode on Arch: leaves tokamak-session verbatim
+            s3 = Path(td) / "native_arch"
+            (s3 / "libexec").mkdir(parents=True)
+            (s3 / "libexec/tokamak-session").write_text(SAMPLE_TOKAMAK_SESSION, encoding="utf-8")
+            arch_host = {
+                "plasma_dbus_helper": "/usr/lib/plasma-dbus-run-session-if-needed",
+                "qt_plugins": "/usr/lib/qt6/plugins",
+                "qt_qml": "/usr/lib/qt6/qml",
+                "qdbus_bin": "/usr/lib/qt6/bin/qdbus",
+            }
+            tk.patch_tokamak_session_files(s3, arch_host, "native")
+            self.assertEqual((s3 / "libexec/tokamak-session").read_text(encoding="utf-8"), SAMPLE_TOKAMAK_SESSION)
+
+    def test_copy_qt_runtime_trees_curated(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src_qt6"
+            dst = Path(td) / "dst_qt6"
+            for rel in (
+                "plugins/platforms/libqwayland.so",
+                "plugins/imageformats/libqjpeg.so",
+                "plugins/imageformats/kimg_exr.so",
+                "plugins/sqldrivers/libqsqlite.so",
+                "plugins/sqldrivers/libqsqlmysql.so",
+                "qml/QtQuick/libqtquick2plugin.so",
+                "qml/QtWebEngine/libqtwebengine.so",
+                "qml/builtins.qmltypes",
+            ):
+                p = src / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"data")
+
+            tk.copy_qt_runtime_trees(src, dst, curated=True)
+            self.assertTrue((dst / "plugins/platforms/libqwayland.so").is_file())
+            self.assertTrue((dst / "plugins/imageformats/libqjpeg.so").is_file())
+            self.assertFalse((dst / "plugins/imageformats/kimg_exr.so").exists())
+            self.assertTrue((dst / "plugins/sqldrivers/libqsqlite.so").is_file())
+            self.assertFalse((dst / "plugins/sqldrivers/libqsqlmysql.so").exists())
+            self.assertTrue((dst / "qml/QtQuick/libqtquick2plugin.so").is_file())
+            self.assertFalse((dst / "qml/QtWebEngine/libqtwebengine.so").exists())
+            self.assertTrue((dst / "qml/builtins.qmltypes").is_file())
+
+    def test_find_soname_aliases_mocked_fedora(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tk_src = root / "tk"
+            (tk_src / "lib").mkdir(parents=True)
+            fed_lib = root / "lib64"
+            fed_lib.mkdir()
+            (fed_lib / "libbz2.so.1").write_bytes(b"bz2")
+            (fed_lib / "liblmdb.so.0.0.0").write_bytes(b"lmdb")
+
+            with mock.patch.object(tk, "candidate_host_libdirs", return_value=[str(fed_lib)]):
+                aliases = tk.find_soname_aliases(tk_src, {"libdir": str(fed_lib)})
+            self.assertEqual(aliases["libbz2.so.1.0"], str(fed_lib / "libbz2.so.1"))
+            self.assertEqual(aliases["liblmdb.so"], str(fed_lib / "liblmdb.so.0.0.0"))
+
+    def test_state_and_compat_manifest_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            opt = Path(td)
+            (opt / "lib/qt6/plugins/platforms").mkdir(parents=True)
+            (opt / "lib/qt6/plugins/platforms/libqwayland.so").write_bytes(b"elf")
+
+            meta = {"version": "202612270254", "built": "2026-12-28T12:59+00:00", "fixes_in": "1342", "sha256": "a" * 64, "source": "iso"}
+            tk.write_state_file(opt, meta)
+            self.assertEqual(tk.read_state_file(opt / ".tokamak-session-state"), meta)
+
+            compat = {"mode": "isolated-qt", "qt_ver": "6.12.1", "qt_priv_abi": "Qt_6_PRIVATE_API", "shims": {"libmd4c.so.0": "libmd4c.so.0.6.0"}}
+            tk.write_compat_manifest(opt, compat)
+            with mock.patch.object(tk, "OPT_DIR", opt), mock.patch.object(tk, "COMPAT_FILE", opt / ".tokamak-compat.json"):
+                self.assertTrue(tk.can_reuse_saved_compat({"qt_ver": "6.12.1", "qt_priv_abi": "Qt_6_PRIVATE_API"}))
+                self.assertFalse(tk.can_reuse_saved_compat({"qt_ver": "6.13.0", "qt_priv_abi": "Qt_6_PRIVATE_API"}))
+
+    def test_redact_text(self):
+        raw = "path=/home/alice/.local/share user/alice User=alice Refreshed user assets for alice"
+        redacted = tk.redact_text(raw, "/home/alice", "alice")
+        self.assertNotIn("alice", redacted)
+        self.assertIn("~/.local/share", redacted)
+        self.assertIn("user/<user>", redacted)
+        self.assertIn("User=<user>", redacted)
+        self.assertIn("for <user>", redacted)
+
+    def test_reconstruct_self_script_from_pipe(self):
+        with tempfile.TemporaryDirectory() as td:
+            py_tmp = Path(td) / "embedded.py"
+            py_tmp.write_text("print('hello-tokamak')\n", encoding="utf-8")
+            dst = Path(td) / "install.sh"
+            with mock.patch.dict(os.environ, {"TOKAMAK_SELF_PATH": "", "TOKAMAK_PY_PATH": str(py_tmp)}):
+                tk.reconstruct_self_script(dst)
+            self.assertEqual(subprocess.run(["bash", "-n", str(dst)]).returncode, 0)
+            cp = subprocess.run([str(dst)], capture_output=True, text=True, check=True)
+            self.assertEqual(cp.stdout.strip(), "hello-tokamak")
+
+
+if __name__ == "__main__":
+    unittest.main()

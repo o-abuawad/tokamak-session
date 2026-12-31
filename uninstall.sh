@@ -66,6 +66,7 @@ rm -rf /opt/tokamak \
        /run/tokamak-apply-swap.sh \
        /run/tokamak-update-assets.sh \
        /run/tokamak-desktop.staged \
+       /run/tokamak-mount-* \
        /var/log/tokamak-session-swap.log \
        /usr/share/wayland-sessions/tokamak.desktop
 EOF
