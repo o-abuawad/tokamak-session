@@ -29,10 +29,21 @@ tk = load_install_module()
 
 SAMPLE_TOKAMAK_SESSION = """#!/bin/bash
 P=/opt/tokamak
+D=$XDG_RUNTIME_DIR/systemd/user.control
+B=$XDG_RUNTIME_DIR/dbus-1/services
+if [ "$1" = --cleanup ]; then
+  shift
+  rm -f "$B"/org.kde{,.private}.KOnlineAccounts.service
+  for n in "$@"; do rm -rf "${D:?}/${n:?}"; done
+  exec systemctl --user daemon-reload
+fi
 export TOKAMAK=1
 export QT_PLUGIN_PATH=$P/lib/plugins:$P/lib/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}
 export QML_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml${QML_IMPORT_PATH:+:$QML_IMPORT_PATH}
 export QML2_IMPORT_PATH=$QML_IMPORT_PATH
+mkdir -p "$B"
+cp "$P"/share/dbus-1/services/org.kde{,.private}.KOnlineAccounts.service "$B/" &&
+  busctl --user --quiet call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
 exec "$P/libexec/tokamak-wait" 2 /usr/lib/plasma-dbus-run-session-if-needed "$P/bin/startplasma-wayland" "$0" --cleanup "${installed[@]}"
 """
 
@@ -162,6 +173,8 @@ class TestTokamakSession(unittest.TestCase):
             self.assertIn("export QT_PLUGIN_PATH=$P/lib/plugins:$P/lib/qt6/plugins\n", patched)
             self.assertIn("export QML_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml\n", patched)
             self.assertNotIn("/usr/lib64/qt6/plugins", patched)
+            self.assertIn('"$P"/share/dbus-1/services/*.service', patched)
+            self.assertIn("tokamak-dbus-services", patched)
             self.assertIn("/usr/bin/qdbus-qt6", (s1 / "lib/systemd/user/plasma-restoresession.service").read_text(encoding="utf-8"))
             self.assertEqual(subprocess.run(["bash", "-n", str(s1 / "libexec/tokamak-session")]).returncode, 0)
 
@@ -266,6 +279,39 @@ class TestTokamakSession(unittest.TestCase):
             self.assertEqual(subprocess.run(["bash", "-n", str(dst)]).returncode, 0)
             cp = subprocess.run([str(dst)], capture_output=True, text=True, check=True)
             self.assertEqual(cp.stdout.strip(), "hello-tokamak")
+
+
+    def test_plan_compat_catches_base_origin_hidden_dep(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tk_src = root / "tk"
+            (tk_src / "lib").mkdir(parents=True)
+            base = root / "base"
+            plug = base / "usr/lib/qt6/plugins/imageformats/libqjpeg.so"
+            plug.parent.mkdir(parents=True)
+            plug.write_bytes(b"elf")
+            real_jpeg = base / "usr/lib/libjpeg.so.8.3.2"
+            real_jpeg.write_bytes(b"elf")
+            (base / "usr/lib/libjpeg.so.8").symlink_to("libjpeg.so.8.3.2")
+            fed_lib = root / "lib64"
+            fed_lib.mkdir()
+
+            host = {"libdir": str(fed_lib), "qt_plugins": "", "pkg_manager": "dnf"}
+            fake_ldd = mock.Mock(stdout="", stderr="", returncode=0)
+
+            def fake_abi(path):
+                if str(path).endswith("libqjpeg.so"):
+                    return {"valid": True, "machine": 62, "needed": ["libjpeg.so.8", "libc.so.6"], "verdef": set(), "verneed": {}}
+                return {"valid": True, "machine": 62, "needed": ["libc.so.6"], "verdef": set(), "verneed": {}}
+
+            with (
+                mock.patch.object(tk, "candidate_host_libdirs", return_value=[str(fed_lib)]),
+                mock.patch.object(tk, "read_elf_abi", side_effect=fake_abi),
+                mock.patch.object(tk, "run_cmd", return_value=fake_ldd),
+            ):
+                plan = tk.plan_compat_layer(tk_src, base, host, {"qt_ver": "6.12.1", "qt_priv_abi": "Qt_6_PRIVATE_API"}, "isolated-qt", False)
+
+            self.assertEqual(plan["shims"].get("libjpeg.so.8"), str(real_jpeg.resolve()))
 
 
 if __name__ == "__main__":

@@ -159,6 +159,8 @@ EXTRA_REL_TARGETS = (
     "lib/libexec/org_kde_powerdevil",
     "lib/libexec/polkit-kde-authentication-agent-1",
     "lib/libexec/kscreenlocker_greet",
+    "lib/libexec/ksmserver-logout-greeter",
+    "bin/plasma-shutdown",
     "lib/qml/org/kde/plasma/private/digitalclock/libdigitalclockplugin.so",
     "lib/qml/org/kde/plasma/private/kicker/libkickerplugin.so",
 )
@@ -711,6 +713,8 @@ def collect_link_targets(prefix: Path, *, qt_plugins_dir: str = "") -> tuple[lis
             ("platforms/libqwayland.so", True),
             ("iconengines/libqsvgicon.so", False),
             ("imageformats/libqjpeg.so", False),
+            ("imageformats/libqtiff.so", False),
+            ("imageformats/libqwebp.so", False),
             ("sqldrivers/libqsqlite.so", False),
             ("tls/libqopensslbackend.so", False),
         ):
@@ -1274,6 +1278,21 @@ def plan_compat_layer(
                         if src and any(lib_defines_symbol(src, s) for s in syms):
                             candidates.add(needed_lib)
 
+            # Files inside base_mnt resolve $ORIGIN back to base_mnt/usr/lib,
+            # which hides missing host libs like libjpeg.so.8 from ldd.
+            if base_mnt is not None:
+                base_real = os.path.realpath(str(base_mnt))
+                base_prefix = base_real if base_real.endswith(os.sep) else base_real + os.sep
+                for tgt in scan_list:
+                    if not os.path.realpath(str(tgt)).startswith(base_prefix):
+                        continue
+                    for dep in read_elf_abi(tgt)["needed"]:
+                        if dep in tried or is_core_system_lib(dep):
+                            continue
+                        if (tk_src / "lib" / dep).exists() or find_host_lib(dep, host["libdir"]):
+                            continue
+                        candidates.add(dep)
+
             for soname in sorted(candidates):
                 if not soname or soname in tried or is_core_system_lib(soname):
                     continue
@@ -1364,6 +1383,34 @@ def patch_tokamak_session_files(stage_dir: Path, host: dict, compat_mode: str) -
             # Do not inherit or append incompatible host Qt plugin/QML dirs
             text = text.replace(qt_plug_line, "export QT_PLUGIN_PATH=$P/lib/plugins:$P/lib/qt6/plugins")
             text = text.replace(qt_qml_line, "export QML_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml")
+            # Register all Tokamak D-Bus services so dbus-broker doesn't launch host
+            # binaries (like ksmserver-logout-greeter) against /opt/tokamak/lib.
+            old_cleanup = '  rm -f "$B"/org.kde{,.private}.KOnlineAccounts.service'
+            new_cleanup = (
+                '  if [ -f "$XDG_RUNTIME_DIR/tokamak-dbus-services" ]; then\n'
+                '    while IFS= read -r _s; do [ -n "$_s" ] && rm -f "$B/$_s"; done < "$XDG_RUNTIME_DIR/tokamak-dbus-services"\n'
+                '    rm -f "$XDG_RUNTIME_DIR/tokamak-dbus-services"\n'
+                '    busctl --user --quiet call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig || true\n'
+                '  fi'
+            )
+            old_cp = (
+                'cp "$P"/share/dbus-1/services/org.kde{,.private}.KOnlineAccounts.service "$B/" &&\n'
+                '  busctl --user --quiet call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig'
+            )
+            new_cp = (
+                'touch "$XDG_RUNTIME_DIR/tokamak-dbus-services"\n'
+                'for _f in "$P"/share/dbus-1/services/*.service; do\n'
+                '  [ -f "$_f" ] || continue\n'
+                '  _n=$(basename "$_f")\n'
+                '  [ -e "$B/$_n" ] && continue\n'
+                '  cp "$_f" "$B/$_n" && printf \'%s\\n\' "$_n" >> "$XDG_RUNTIME_DIR/tokamak-dbus-services"\n'
+                'done\n'
+                'busctl --user --quiet call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig'
+            )
+            if old_cleanup in text:
+                text = text.replace(old_cleanup, new_cleanup, 1)
+            if old_cp in text:
+                text = text.replace(old_cp, new_cp, 1)
         else:
             if host["qt_plugins"] and host["qt_plugins"] != "/usr/lib/qt6/plugins" and host["qt_plugins"] not in text:
                 text = text.replace(qt_plug_line, f"{qt_plug_line}:{host['qt_plugins']}")
