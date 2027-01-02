@@ -1,8 +1,8 @@
 # tokamak-session
 
-Install, verify, update, and remove Niccolò Venerandi's experimental [Tokamak](https://nicco.love/tokamak/#desktop) KDE Plasma build as an isolated Wayland session in `/opt/tokamak`, leaving your regular Plasma session and system packages untouched.
+Install, verify, update, and remove Niccolò Venerandi's experimental [Tokamak](https://tokam.ac/) KDE Plasma build as an isolated Wayland session in `/opt/tokamak`, leaving your regular Plasma session and system packages untouched.
 
-This repository contains scripts only. No KDE or Tokamak binaries are redistributed; official builds are fetched from `nicco.love/tokamak/download.json` and Cloudflare R2 (`.raw` images with SHA-256 checksums), or read from a local image you downloaded yourself.
+This repository contains scripts only. No KDE or Tokamak binaries are redistributed; official builds are fetched from `download.tokam.ac` (with metadata from `nicco.love/tokamak/download.json`, `.raw` images with SHA-256 checksums), or read from a local image you downloaded yourself.
 
 ## Screenshots
 
@@ -16,12 +16,12 @@ Tokamak builds are `x86_64` ELF binaries built on KDE Linux (Arch-based, `glibc 
 
 | Host profile | Examples | Mode | Install source |
 | --- | --- | --- | --- |
-| Matching Qt version **and** `Qt_6_PRIVATE_API` | Arch, CachyOS, EndeavourOS, Manjaro, Garuda | `native` | Standalone `~545 MB` `.raw` (`--update`) works directly. |
-| Compatible glibc/libstdc++, different Qt version **or** private API tag (`Qt_6.12_PRIVATE_API`) | Fedora 45, openSUSE Tumbleweed, Debian Sid/Testing (when glibc/libstdc++ match) | `isolated-qt` | **Full ISO (`~8.5 GB`) once** per Qt release; future `--update` runs stay `~545 MB`. |
+| Matching Qt version **and** `Qt_6_PRIVATE_API` | Arch, CachyOS, EndeavourOS, Manjaro, Garuda | `native` | Standalone `~563 MB` `.raw` (`--update`) works directly. |
+| Compatible glibc/libstdc++, different Qt version **or** private API tag (`Qt_6.12_PRIVATE_API`) | Fedora 45, openSUSE Tumbleweed, Debian Sid/Testing (when glibc/libstdc++ match) | `isolated-qt` | **Full ISO (`~8.7 GB`) once** per Qt release; future `--update` runs stay `~563 MB`. |
 | Immutable / read-only `/usr` | Fedora Kinoite, Bazzite, SteamOS, NixOS | Unsupported | Detected upfront; `/usr/share/wayland-sessions/` must be writable. |
 | Older glibc/libstdc++, non-`x86_64`, or no Plasma Wayland | Ubuntu LTS, Debian Stable, ARM64, GNOME-only | Unsupported | Detected upfront with exact version requirements. |
 
-Why Fedora 45 needs the full ISO once: Fedora compiles Qt `6.12.1` with `Qt_6.12_PRIVATE_API` instead of `Qt_6_PRIVATE_API` and uses different SONAMEs (`libbz2.so.1`, `liblmdb.so.0.0.0`, `libdisplay-info.so.3`). On a one-time ISO install, `install.sh` bundles the matching Qt 6 runtime, plugins (`platforms/libqwayland.so`, `imageformats`, `sqldrivers`, `tls`), QML (`QtQuick`), and missing non-core libraries strictly inside `/opt/tokamak/` (never touching `/usr`) and carries them forward automatically on future `~545 MB` `--update` runs.
+Why Fedora 45 needs the full ISO once: Fedora compiles Qt `6.12.1` with `Qt_6.12_PRIVATE_API` instead of `Qt_6_PRIVATE_API` and uses different SONAMEs (`libbz2.so.1`, `liblmdb.so.0.0.0`, `libdisplay-info.so.3`). On a one-time ISO install, `install.sh` bundles the matching Qt 6 runtime, plugins (`platforms/libqwayland.so`, `imageformats`, `sqldrivers`, `tls`), QML (`QtQuick`), and any missing or newer non-core libraries strictly inside `/opt/tokamak/` (never touching `/usr`). Across future `~563 MB` `--update` runs, `install.sh` scans all ELF binaries, libraries, and plugins automatically, carries needed shims forward (including `RUNPATH`-resolved transitive deps), and drops them once the host catches up.
 
 ## How it works
 
@@ -41,14 +41,16 @@ The installer mounts the supplied `.raw` or `.iso` read-only in a single privile
   plasma/desktoptheme/union/
   plasma/look-and-feel/org.kde.tokamak*.desktop
   union/styles/tokamak*
+  wallpapers/Glass*
+  fonts/tokamak/
 ```
 
 - **No host package changes:** `/usr/lib`, `/usr/lib64`, `/usr/share/wayland-sessions/plasma.desktop`, and your package manager are untouched. Systemd user unit overrides live in `$XDG_RUNTIME_DIR/systemd/user.control/` only while logged into Tokamak and are cleared on logout.
-- **Cross-distro path patching:** Patches `/opt/tokamak/libexec/tokamak-session` and `plasma-restoresession.service` inside `/opt/tokamak` for your distro's `plasma-dbus-run-session-if-needed` (`/usr/libexec/...` on Fedora/openSUSE) and `qdbus` (`qdbus-qt6`, `qdbus6`).
+- **Cross-distro path patching:** Patches `/opt/tokamak/libexec/tokamak-session` and `plasma-restoresession.service` inside `/opt/tokamak` for your distro's `plasma-dbus-run-session-if-needed` (`/usr/libexec/...` on Fedora/openSUSE) and `qdbus` (`qdbus-qt6`, `qdbus6`), reads release hashes from `.tokamak-session-state` for cache resets, and applies `cap_sys_nice=ep` on `/opt/tokamak/bin/kwin_wayland` when `setcap` is available.
 
 ## Quick start
 
-### Arch / CachyOS / `native` hosts: install latest `.raw` directly (`~545 MB`)
+### Arch / CachyOS / `native` hosts: install latest `.raw` directly (`~563 MB`)
 
 Run without cloning:
 
@@ -67,7 +69,7 @@ chmod +x install.sh uninstall.sh
 
 ### Fedora 45 / non-Arch hosts (or local `.iso` / `.raw`)
 
-Download the Tokamak KDE Linux ISO once from [nicco.love/tokamak](https://nicco.love/tokamak/#desktop), then run:
+Download the Tokamak KDE Linux ISO once from [tokam.ac](https://tokam.ac/), then run:
 
 ```bash
 git clone https://github.com/o-abuawad/tokamak-session.git
@@ -98,8 +100,8 @@ You can also auto-detect a single `tokamak*.raw` or `tokamak*.iso` in `~/Downloa
 ## Updating
 
 ```bash
-./install.sh --check    # read-only check against download.json + .raw.sha256
-./install.sh --update   # download newer .raw (~545 MB), verify SHA-256, and install
+./install.sh --check    # read-only check against tokamak.sha256 + download.json
+./install.sh --update   # download newer .raw (~563 MB), verify SHA-256, and install
 ```
 
 Checks compare the upstream `.raw.sha256` against `/opt/tokamak/.tokamak-session-state`, so same-version rebuilds are detected too. Verified downloads are cached in `~/.cache/tokamak-session/` (older `.raw` files are pruned automatically).
@@ -133,8 +135,8 @@ The timer runs a copy of `install.sh` at `~/.local/share/tokamak-session/install
 | Flag | Description |
 | --- | --- |
 | *(none)* | Install from the given path, or auto-detect a single `~/Downloads/tokamak*.{raw,iso}`. |
-| `--check` | Check upstream `download.json` and `.raw.sha256` (read-only). |
-| `--update` | Download the latest `tokamak_<version>.raw` (`~545 MB`), verify SHA-256, and install or stage. |
+| `--check` | Check upstream `tokamak.sha256` and `download.json` (read-only). |
+| `--update` | Download the latest `.raw` (`~563 MB`), verify SHA-256, and install or stage. |
 | `--verify` | Check `/opt/tokamak`, build state, compat mode, desktop entry, ABI, `ldd -r` links, assets, shell overrides, live processes, and timer status. |
 | `--report` | Print a redacted, capped Markdown debug report to stdout. |
 | `--enable-auto-check` | Enable the notify-only `systemd --user` update timer. |
@@ -201,5 +203,5 @@ curl -fsSL https://raw.githubusercontent.com/o-abuawad/tokamak-session/main/inst
 
 ## Credits & license
 
-- Tokamak design and builds: [Niccolò Venerandi](https://nicco.love/tokamak/) ([proposal article](https://thelibre.news/a-proposal-for-a-new-kde-styling-system/))
+- Tokamak design and builds: [Niccolò Venerandi](https://tokam.ac/) ([proposal article](https://thelibre.news/a-proposal-for-a-new-kde-styling-system/))
 - Scripts and documentation in this repository: MIT License (`LICENSE`)

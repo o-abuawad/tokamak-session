@@ -314,5 +314,132 @@ class TestTokamakSession(unittest.TestCase):
             self.assertEqual(plan["shims"].get("libjpeg.so.8"), str(real_jpeg.resolve()))
 
 
+        # Unbundled Tokamak build (20261231+): no libQt6Core.so.6 in /opt/tokamak/lib
+        unbundled = {"qt_ver": "", "qt_min_minor": "6.12", "qt_priv_abi": "Qt_6_PRIVATE_API"}
+        mode, _ = tk.decide_compat_mode({"qt_ver": "6.12.1", "qt_priv_abi": "Qt_6_PRIVATE_API"}, unbundled)
+        self.assertEqual(mode, "native")
+        mode, _ = tk.decide_compat_mode({"qt_ver": "6.12.1", "qt_priv_abi": "Qt_6.12_PRIVATE_API"}, unbundled)
+        self.assertEqual(mode, "isolated-qt")
+        mode, _ = tk.decide_compat_mode({"qt_ver": "6.11.0", "qt_priv_abi": "Qt_6_PRIVATE_API"}, unbundled)
+        self.assertEqual(mode, "isolated-qt")
+
+
+class TestTokamakNewLauncher(unittest.TestCase):
+    def test_patch_20261231_launcher(self):
+        new_sess = """#!/bin/bash
+P=/opt/tokamak
+export QT_PLUGIN_PATH=$P/lib/plugins:$P/lib/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}
+export QML2_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml${QML2_IMPORT_PATH:+:$QML2_IMPORT_PATH}
+unset QML_IMPORT_PATH
+N=$(sed -n 's/^TOKAMAK_RELEASE=//p' /usr/lib/extension-release.d/extension-release.tokamak)
+/usr/lib/plasma-dbus-run-session-if-needed "$P/bin/startplasma-wayland" &
+"""
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td)
+            (s / "libexec").mkdir()
+            (s / "libexec/tokamak-session").write_text(new_sess, encoding="utf-8")
+            fed = {
+                "plasma_dbus_helper": "/usr/libexec/plasma-dbus-run-session-if-needed",
+                "qt_plugins": "/usr/lib64/qt6/plugins",
+                "qt_qml": "/usr/lib64/qt6/qml",
+                "qdbus_bin": "/usr/bin/qdbus-qt6",
+            }
+            tk.patch_tokamak_session_files(s, fed, "isolated-qt")
+            out = (s / "libexec/tokamak-session").read_text(encoding="utf-8")
+            self.assertIn("/usr/libexec/plasma-dbus-run-session-if-needed", out)
+            self.assertIn("/opt/tokamak/.tokamak-session-state", out)
+            self.assertIn("export QML2_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml\n", out)
+            self.assertEqual(subprocess.run(["bash", "-n", str(s / "libexec/tokamak-session")]).returncode, 0)
+
+
+class TestAutoShimSync(unittest.TestCase):
+    def test_parse_so_version(self):
+        self.assertGreater(tk.parse_so_version("libKF6ConfigWidgets.so.6.34.0"), tk.parse_so_version("libKF6ConfigWidgets.so.6.33.0"))
+        self.assertGreater(tk.parse_so_version("libical.so.4.0.9"), tk.parse_so_version("libical.so.4.0"))
+        self.assertEqual(tk.parse_so_version("libfoo.so"), ())
+
+    def test_parse_ldd_output_detects_runpath_leak(self):
+        sample = "\n".join([
+            "\tlibKF6ConfigWidgets.so.6 => /opt/tokamak/lib/libKF6ConfigWidgets.so.6 (0x00007f00)",
+            "\tlibQt6Core.so.6 => /usr/lib/libQt6Core.so.6 (0x00007f01)",
+            "\tlibkwin.so.6 => /run/tokamak-mount-xyz/raw/opt/tokamak/lib/libkwin.so.6 (0x00007f02)",
+        ])
+        parsed = tk.parse_ldd_output(
+            sample,
+            ("/run/tokamak-mount-xyz/raw/opt/tokamak",),
+            stale_opt_lib_prefix="/opt/tokamak/lib/",
+        )
+        self.assertEqual(parsed["leaked_opt_libs"], ["libKF6ConfigWidgets.so.6"])
+
+    def test_plan_compat_carries_leaked_and_transitive_shims_and_drops_when_host_catches_up(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tk_src = root / "tk_src"
+            (tk_src / "bin").mkdir(parents=True)
+            (tk_src / "lib").mkdir(parents=True)
+            dolphin = tk_src / "bin/dolphin"
+            dolphin.write_bytes(b"\x7fELFdummy")
+
+            old_opt = root / "opt_tokamak"
+            (old_opt / "lib").mkdir(parents=True)
+            (old_opt / "lib/libKF6ConfigWidgets.so.6.34.0").write_bytes(b"cw")
+            (old_opt / "lib/libKF6ConfigWidgets.so.6").symlink_to("libKF6ConfigWidgets.so.6.34.0")
+            (old_opt / "lib/libKF6CalendarCore.so.6.34.0").write_bytes(b"cal")
+            (old_opt / "lib/libKF6CalendarCore.so.6").symlink_to("libKF6CalendarCore.so.6.34.0")
+            (old_opt / "lib/libical.so.4.0.9").write_bytes(b"ical")
+            (old_opt / "lib/libical.so.4.0").symlink_to("libical.so.4.0.9")
+
+            host_lib = root / "host_lib"
+            host_lib.mkdir()
+            (host_lib / "libKF6ConfigWidgets.so.6.33.0").write_bytes(b"old")
+            (host_lib / "libKF6ConfigWidgets.so.6").symlink_to("libKF6ConfigWidgets.so.6.33.0")
+
+            host = {"libdir": str(host_lib), "qt_plugins": "", "pkg_manager": "pacman"}
+            old_opt_prefix = str((old_opt / "lib").resolve())
+
+            def fake_run(cmd, env=None, check=False):
+                tgt = cmd[-1]
+                if tgt.endswith("bin/dolphin"):
+                    return mock.Mock(
+                        returncode=0,
+                        stderr="",
+                        stdout=(
+                            f"\tlibKF6ConfigWidgets.so.6 => {old_opt_prefix}/libKF6ConfigWidgets.so.6 (0x1)\n"
+                            f"\tlibKF6CalendarCore.so.6 => {old_opt_prefix}/libKF6CalendarCore.so.6 (0x2)\n"
+                        ),
+                    )
+                if tgt.endswith("libKF6CalendarCore.so.6.34.0"):
+                    return mock.Mock(returncode=0, stderr="", stdout="\tlibical.so.4.0 => not found\n")
+                return mock.Mock(returncode=0, stderr="", stdout="")
+
+            with (
+                mock.patch.object(tk, "OPT_DIR", old_opt),
+                mock.patch.object(tk, "COMPAT_FILE", old_opt / ".tokamak-compat.json"),
+                mock.patch.object(tk, "candidate_host_libdirs", return_value=[str(host_lib)]),
+                mock.patch.object(tk, "run_cmd", side_effect=fake_run),
+            ):
+                plan = tk.plan_compat_layer(tk_src, None, host, {"qt_ver": "6.12.1", "qt_priv_abi": "Qt_6_PRIVATE_API"}, "native", False)
+
+            self.assertIn("libKF6ConfigWidgets.so.6", plan["shims"])
+            self.assertIn("libKF6CalendarCore.so.6", plan["shims"])
+            self.assertIn("libical.so.4.0", plan["shims"])
+
+            # Once host upgrades to 6.34.0, libKF6ConfigWidgets shim is dropped automatically
+            (host_lib / "libKF6ConfigWidgets.so.6").unlink()
+            (host_lib / "libKF6ConfigWidgets.so.6.34.0").write_bytes(b"new")
+            (host_lib / "libKF6ConfigWidgets.so.6").symlink_to("libKF6ConfigWidgets.so.6.34.0")
+            with (
+                mock.patch.object(tk, "OPT_DIR", old_opt),
+                mock.patch.object(tk, "COMPAT_FILE", old_opt / ".tokamak-compat.json"),
+                mock.patch.object(tk, "candidate_host_libdirs", return_value=[str(host_lib)]),
+                mock.patch.object(tk, "run_cmd", side_effect=fake_run),
+            ):
+                plan2 = tk.plan_compat_layer(tk_src, None, host, {"qt_ver": "6.12.1", "qt_priv_abi": "Qt_6_PRIVATE_API"}, "native", False)
+
+            self.assertNotIn("libKF6ConfigWidgets.so.6", plan2["shims"])
+            self.assertIn("libKF6CalendarCore.so.6", plan2["shims"])
+            self.assertIn("libical.so.4.0", plan2["shims"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ trap 'rm -f "$_TOKAMAK_PY"' EXIT
 
 cat <<'__TOKAMAK_PY__' > "$_TOKAMAK_PY"
 import argparse
+import concurrent.futures
 import glob
 import hashlib
 import json
@@ -34,7 +35,8 @@ import urllib.request
 from pathlib import Path
 
 DOWNLOAD_JSON_URL = "https://nicco.love/tokamak/download.json"
-R2_BASE_URL = "https://pub-839752acc89245aba416d6ab3ea4aa2d.r2.dev"
+TOKAMAK_SHA_URL = "https://download.tokam.ac/updates/v1/stable/tokamak.sha256"
+TOKAMAK_FILES_URL = "https://download.tokam.ac/updates/v1/files"
 RAW_INSTALL_URL = "https://raw.githubusercontent.com/o-abuawad/tokamak-session/main/install.sh"
 
 OPT_DIR = Path("/opt/tokamak")
@@ -62,8 +64,29 @@ SONAME_ALIASES = {
     "liblmdb.so": ("liblmdb.so.0", "liblmdb.so.0.0.0"),
 }
 
-# Unbundled Qt 6 / KDE libraries needed in isolated-qt mode (excludes WebEngine/Designer/Quick3D bloat)
+# Unbundled Qt 6 / KDE libs for isolated-qt mode (skipped when already in /opt/tokamak/lib)
 ISOLATED_QT_LIBS = (
+    "libQt6Core.so.6",
+    "libQt6DBus.so.6",
+    "libQt6Gui.so.6",
+    "libQt6Network.so.6",
+    "libQt6Widgets.so.6",
+    "libQt6Qml.so.6",
+    "libQt6QmlMeta.so.6",
+    "libQt6QmlModels.so.6",
+    "libQt6QmlWorkerScript.so.6",
+    "libQt6Quick.so.6",
+    "libQt6QuickControls2.so.6",
+    "libQt6QuickControls2Impl.so.6",
+    "libQt6QuickDialogs2.so.6",
+    "libQt6QuickEffects.so.6",
+    "libQt6QuickLayouts.so.6",
+    "libQt6QuickShapes.so.6",
+    "libQt6QuickTemplates2.so.6",
+    "libQt6QuickWidgets.so.6",
+    "libQt6ShaderTools.so.6",
+    "libQt6Svg.so.6",
+    "libQt6WaylandClient.so.6",
     "libQt6Concurrent.so.6",
     "libQt6Core5Compat.so.6",
     "libQt6EglFSDeviceIntegration.so.6",
@@ -406,6 +429,94 @@ def is_core_system_lib(soname: str) -> bool:
     return any(soname.startswith(p) for p in CORE_SYSTEM_LIB_PREFIXES)
 
 
+def parse_so_version(path_str: str) -> tuple[int, ...]:
+    """Read trailing numeric version from a resolved shared library name."""
+    if not path_str:
+        return ()
+    name = os.path.basename(os.path.realpath(path_str))
+    m = re.search(r"\.so\.(\d+(?:\.\d+)*)$", name)
+    return parse_ver_tuple(m.group(1)) if m else ()
+
+
+def is_elf_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def collect_internal_subdir_libs(tk_src: Path) -> set[str]:
+    """Find bundled .so files living in /opt/tokamak/lib/<subdir>/ (e.g. libDiscoverCommon.so)."""
+    lib_dir = tk_src / "lib"
+    found: set[str] = set()
+    if not lib_dir.is_dir():
+        return found
+    skip = {"plugins", "qml", "cmake", "pkgconfig", "libreoffice", "python3"}
+    for entry in lib_dir.iterdir():
+        if not entry.is_dir() or entry.is_symlink() or entry.name in skip or entry.name.startswith("python"):
+            continue
+        for root, _, files in os.walk(entry):
+            for name in files:
+                if ".so" in name:
+                    found.add(name)
+    return found
+
+
+def collect_all_scan_targets(tk_src: Path) -> tuple[list[Path], list[Path]]:
+    """Return (elf_bins_for_full_check, libs_and_plugins_for_missing_check)."""
+    bins: list[Path] = []
+    seen_bins: set[str] = set()
+    for rel in ("bin", "libexec", "lib/libexec"):
+        root = tk_src / rel
+        if not root.is_dir():
+            continue
+        for dp, _, files in os.walk(root):
+            for name in sorted(files):
+                p = Path(dp) / name
+                if p.is_symlink() or not p.is_file() or not is_elf_file(p):
+                    continue
+                s = str(p)
+                if s not in seen_bins:
+                    seen_bins.add(s)
+                    bins.append(p)
+
+    union_dir = tk_src / "lib/plugins/union"
+    if union_dir.is_dir():
+        for p in sorted(union_dir.glob("*.so")):
+            s = str(p)
+            if p.is_file() and s not in seen_bins:
+                seen_bins.add(s)
+                bins.append(p)
+
+    libs: list[Path] = []
+    seen_libs: set[str] = set()
+    top_lib = tk_src / "lib"
+    if top_lib.is_dir():
+        for entry in sorted(top_lib.iterdir()):
+            if ".so" in entry.name and not entry.is_symlink() and entry.is_file():
+                s = str(entry)
+                if s not in seen_libs:
+                    seen_libs.add(s)
+                    libs.append(entry)
+    for sub in ("lib/plugins", "lib/qml"):
+        root = tk_src / sub
+        if not root.is_dir():
+            continue
+        for dp, _, files in os.walk(root):
+            for name in sorted(files):
+                if ".so" not in name:
+                    continue
+                p = Path(dp) / name
+                if p.is_symlink() or not p.is_file():
+                    continue
+                s = str(p)
+                if s not in seen_libs and s not in seen_bins:
+                    seen_libs.add(s)
+                    libs.append(p)
+    return bins, libs
+
+
 def resolve_lib_in_root(root: str | Path, soname: str, subdirs: tuple[str, ...] = ()) -> str:
     """Resolve soname strictly inside root (never escapes to host via absolute symlinks)."""
     root_real = os.path.realpath(str(root))
@@ -726,14 +837,19 @@ def collect_link_targets(prefix: Path, *, qt_plugins_dir: str = "") -> tuple[lis
     return targets, critical
 
 
-def parse_ldd_output(text: str, tk_prefixes: tuple[str, ...]) -> dict:
-    """Classify ldd -r output into missing libs, version mismatches, and undefined symbols."""
+def parse_ldd_output(
+    text: str,
+    tk_prefixes: tuple[str, ...],
+    stale_opt_lib_prefix: str = "",
+) -> dict:
+    """Classify ldd -r output into missing libs, version mismatches, undefined symbols, and RUNPATH leaks."""
     not_found: list[str] = []
     ver_mismatch_lines: list[str] = []
     ver_mismatch_host_libs: list[str] = []
     undef_lines: list[str] = []
     undef_host_libs: list[str] = []
     undef_internal_syms: list[tuple[str, str]] = []  # (symbol, internal_consumer_path)
+    leaked_opt_libs: list[str] = []
 
     def is_internal(path_str: str) -> bool:
         return any(path_str.startswith(pref) for pref in tk_prefixes if pref)
@@ -746,6 +862,15 @@ def parse_ldd_output(text: str, tk_prefixes: tuple[str, ...]) -> dict:
         if m_nf:
             not_found.append(m_nf.group(1))
             continue
+
+        # Detect libs pulled from the previous live /opt/tokamak/lib via RUNPATH during staging.
+        if stale_opt_lib_prefix:
+            m_res = re.match(r"^(\S+)\s+=>\s+(\S+)\s+\(", s)
+            if m_res:
+                soname, resolved = m_res.group(1), m_res.group(2)
+                if resolved.startswith(stale_opt_lib_prefix) and not is_internal(resolved):
+                    leaked_opt_libs.append(soname)
+                    continue
 
         # Example: /opt/tokamak/bin/kwin_wayland: /lib64/libQt6OpenGL.so.6: version `Qt_6_PRIVATE_API' not found (required by /opt/tokamak/lib/libQt6Quick.so.6)
         m_ver = re.search(r":\s+(\S+):\s+version\s+[`']([^']+)'\s+not found\s+\(required by\s+([^)]+)\)", s)
@@ -774,6 +899,7 @@ def parse_ldd_output(text: str, tk_prefixes: tuple[str, ...]) -> dict:
         "undef_lines": undef_lines,
         "undef_host_libs": sorted(set(undef_host_libs)),
         "undef_internal_syms": undef_internal_syms,
+        "leaked_opt_libs": sorted(set(leaked_opt_libs)),
     }
 
 
@@ -889,18 +1015,23 @@ def fetch_remote_meta() -> dict[str, str]:
     version = str(d.get("version", "")).strip()
     if not version:
         die("Could not determine latest Tokamak version from download.json.")
-    raw_url = f"{R2_BASE_URL}/tokamak_{version}.raw"
-    sha_url = f"{raw_url}.sha256"
 
+    # Use download.tokam.ac/updates/v1/stable/tokamak.sha256 for the .raw path and hash
     try:
-        with urllib.request.urlopen(urllib.request.Request(sha_url, headers={"User-Agent": "tokamak-session"}), timeout=20) as resp:
-            sha_line = resp.read().decode("utf-8").strip()
+        with urllib.request.urlopen(urllib.request.Request(TOKAMAK_SHA_URL, headers={"User-Agent": "tokamak-session"}), timeout=20) as resp:
+            sha_text = resp.read().decode("utf-8").strip()
     except Exception as exc:
-        die(f"Failed to fetch {sha_url}: {exc}")
+        die(f"Failed to fetch {TOKAMAK_SHA_URL}: {exc}")
 
-    sha256 = sha_line.split()[0] if sha_line else ""
-    if not re.fullmatch(r"[0-9a-f]{64}", sha256):
-        die(f"Invalid SHA-256 from {sha_url}: {sha_line}")
+    first_line = sha_text.splitlines()[0].strip() if sha_text else ""
+    parts = first_line.split(None, 1)
+    if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+        die(f"Invalid manifest line from {TOKAMAK_SHA_URL}: {first_line}")
+    sha256 = parts[0]
+    rel_raw = parts[1].lstrip("*").strip()
+    if not rel_raw.endswith(".raw") or ".." in rel_raw:
+        die(f"Unexpected .raw path in {TOKAMAK_SHA_URL}: {rel_raw}")
+    raw_url = f"{TOKAMAK_FILES_URL}/{rel_raw}"
 
     raw_mb = "?"
     try:
@@ -1072,11 +1203,13 @@ class MountStack:
         self.close()
 
 
-def inspect_tokamak_requirements(tk_src: Path) -> dict:
+def inspect_tokamak_requirements(tk_src: Path, base_mnt: Path | None = None) -> dict:
     min_glibc_t: tuple[int, ...] = ()
     min_glibc = ""
     min_glibcxx_t: tuple[int, ...] = ()
     min_glibcxx = ""
+    qt_need_versions: set[str] = set()
+    qt_need_priv = ""
 
     probe_rels = (
         "bin/startplasma-wayland",
@@ -1102,12 +1235,31 @@ def inspect_tokamak_requirements(tk_src: Path) -> dict:
         if gx and parse_ver_tuple(gx) > min_glibcxx_t:
             min_glibcxx_t = parse_ver_tuple(gx)
             min_glibcxx = gx
+        for libname, vers in abi["verneed"].items():
+            if libname.startswith("libQt6"):
+                qt_need_versions.update(vers)
+                if not qt_need_priv:
+                    qt_need_priv = extract_qt_priv_abi(vers)
 
     qt_core = tk_src / "lib/libQt6Core.so.6"
-    qt_priv = extract_qt_priv_abi(read_elf_abi(qt_core)["verdef"]) if qt_core.exists() else ""
+    qt_ver = qt_ver_in_dir(tk_src / "lib")
+    if qt_core.exists():
+        qt_priv = extract_qt_priv_abi(read_elf_abi(qt_core)["verdef"])
+    else:
+        # Unbundled build (20261231+): fall back to base ISO for exact version and verneed for ABI tag
+        if not qt_ver and base_mnt is not None:
+            qt_ver = qt_ver_in_dir(base_mnt / "usr/lib")
+        qt_priv = qt_need_priv
+
+    qt_min_minor = max_prefixed_ver(
+        {v for v in qt_need_versions if re.fullmatch(r"Qt_\d+\.\d+", v)},
+        "Qt_",
+    )
     return {
-        "qt_ver": qt_ver_in_dir(tk_src / "lib"),
+        "qt_ver": qt_ver,
+        "qt_min_minor": qt_min_minor,
         "qt_priv_abi": qt_priv,
+        "qt_bundled": qt_core.exists(),
         "min_glibc": min_glibc,
         "min_glibcxx": min_glibcxx,
         "has_style": (tk_src / "share/union/styles/tokamak").is_dir(),
@@ -1115,13 +1267,24 @@ def inspect_tokamak_requirements(tk_src: Path) -> dict:
 
 
 def decide_compat_mode(host: dict, tk_req: dict) -> tuple[str, str]:
-    qt_match = bool(host["qt_ver"] and tk_req["qt_ver"] and host["qt_ver"] == tk_req["qt_ver"])
-    priv_match = bool(host["qt_priv_abi"] and tk_req["qt_priv_abi"] and host["qt_priv_abi"] == tk_req["qt_priv_abi"])
+    if tk_req.get("qt_ver"):
+        qt_match = bool(host["qt_ver"] and host["qt_ver"] == tk_req["qt_ver"])
+    elif tk_req.get("qt_min_minor") and host["qt_ver"]:
+        qt_match = parse_ver_tuple(host["qt_ver"]) >= parse_ver_tuple(tk_req["qt_min_minor"])
+    else:
+        qt_match = bool(host["qt_ver"])
+
+    if tk_req.get("qt_priv_abi"):
+        priv_match = bool(host["qt_priv_abi"] and host["qt_priv_abi"] == tk_req["qt_priv_abi"])
+    else:
+        priv_match = True
+
     if qt_match and priv_match:
         return "native", "Host Qt version and private ABI match Tokamak."
     reasons = []
     if not qt_match:
-        reasons.append(f"Qt version host={host['qt_ver'] or 'unknown'} vs tokamak={tk_req['qt_ver'] or 'unknown'}")
+        need = tk_req.get("qt_ver") or (f">={tk_req['qt_min_minor']}" if tk_req.get("qt_min_minor") else "unknown")
+        reasons.append(f"Qt version host={host['qt_ver'] or 'unknown'} vs tokamak={need}")
     if not priv_match:
         reasons.append(
             f"Qt private ABI host={host['qt_priv_abi'] or 'unknown'} vs tokamak={tk_req['qt_priv_abi'] or 'unknown'}"
@@ -1189,7 +1352,21 @@ def plan_compat_layer(
             return
         shims[soname] = src_real
 
-    # Layer 2: Isolated Qt 6 runtime
+    def host_needs_shim(soname: str, src_path: str) -> bool:
+        host_lib = find_host_lib(soname, host["libdir"])
+        if not host_lib:
+            return True
+        src_ver = parse_so_version(src_path)
+        host_ver = parse_so_version(host_lib)
+        return bool(src_ver and host_ver and src_ver > host_ver)
+
+    def resolve_shim_source(soname: str) -> str:
+        src = resolve_lib_in_root(base_mnt, soname, base_subdirs) if base_mnt is not None else ""
+        if not src and (OPT_DIR / "lib").is_dir():
+            src = resolve_lib_in_root(OPT_DIR / "lib", soname)
+        return src
+
+    # Layer 2: Isolated Qt 6 runtime (plus carry forward saved shims when updating from .raw)
     if compat_mode == "isolated-qt":
         if base_mnt is not None:
             copy_qt_runtime_from = "base"
@@ -1208,8 +1385,22 @@ def plan_compat_layer(
                 src = resolve_lib_in_root(OPT_DIR / "lib", soname)
                 if src:
                     queue_shim(soname, src)
+    elif base_mnt is None and (OPT_DIR / "lib").is_dir():
+        # Keep previously synced shims on .raw updates until the host catches up.
+        saved = read_compat_manifest()
+        for soname in saved.get("shims", {}):
+            if (tk_src / "lib" / soname).exists() or is_core_system_lib(soname):
+                continue
+            src = resolve_lib_in_root(OPT_DIR / "lib", soname)
+            if src and host_needs_shim(soname, src):
+                queue_shim(soname, src)
 
-    # Build temporary symlink dir so ldd -r sees queued aliases & shims during BFS
+    internal_subdir_libs = collect_internal_subdir_libs(tk_src)
+    stale_opt_prefix = ""
+    if (OPT_DIR / "lib").is_dir() and os.path.realpath(str(tk_src)) != os.path.realpath(str(OPT_DIR)):
+        stale_opt_prefix = os.path.realpath(str(OPT_DIR / "lib")) + os.sep
+
+    # Build temporary symlink dir so ldd -r sees queued aliases & shims during closure
     with tempfile.TemporaryDirectory(prefix="tokamak-shimcheck-") as tmp_dir:
         tmp_path = Path(tmp_dir)
 
@@ -1234,33 +1425,78 @@ def plan_compat_layer(
         else:
             qt_plugins_dir = host["qt_plugins"]
 
-        # Layer 3: Reactive ldd -r closure (handles not found, version mismatch, undefined symbols)
+        # Layer 3: Scan all ELF bins/libs/plugins automatically (handles not found, version mismatch, undefined symbols, RUNPATH leaks)
         tried: set[str] = set(aliases) | set(shims)
         tk_prefixes = (str(tk_src), str(tmp_path))
         has_nm = bool(shutil.which("nm"))
+        nm_sym_cache: dict[str, set[str]] = {}
+        ldd_env = {"LD_LIBRARY_PATH": ld_check}
 
-        def lib_defines_symbol(lib_file: str, sym: str) -> bool:
-            if not has_nm:
-                return False
-            cp_nm = run_cmd(["nm", "-D", "--defined-only", lib_file])
-            return cp_nm.returncode == 0 and any(line.split()[-1] == sym for line in cp_nm.stdout.splitlines() if line.strip())
+        def get_defined_syms(lib_file: str) -> set[str]:
+            if lib_file not in nm_sym_cache:
+                cp_nm = run_cmd(["nm", "-D", "--defined-only", lib_file])
+                if cp_nm.returncode == 0:
+                    nm_sym_cache[lib_file] = {
+                        line.split()[-1] for line in cp_nm.stdout.splitlines() if line.strip()
+                    }
+                else:
+                    nm_sym_cache[lib_file] = set()
+            return nm_sym_cache[lib_file]
 
-        for _pass in range(4):
+        def run_ldd_one(args: tuple[str, bool]) -> tuple[str, dict]:
+            tgt_path, relocate = args
+            cmd = ["ldd", "-r", tgt_path] if relocate else ["ldd", tgt_path]
+            cp = run_cmd(cmd, env=ldd_env)
+            parsed = parse_ldd_output((cp.stdout or "") + "\n" + (cp.stderr or ""), tk_prefixes, stale_opt_prefix)
+            return tgt_path, parsed
+
+        core_targets, _ = collect_link_targets(tk_src, qt_plugins_dir=qt_plugins_dir)
+        all_bins, all_libs = collect_all_scan_targets(tk_src)
+        full_check_set: list[Path] = []
+        seen_full: set[str] = set()
+        for p in list(core_targets) + all_bins:
+            s = str(p)
+            if s not in seen_full and p.exists():
+                seen_full.add(s)
+                full_check_set.append(p)
+        fast_check_set = [p for p in all_libs if str(p) not in seen_full and p.exists()]
+        checked_shims: set[str] = set()
+
+        for _pass in range(8):
             added = 0
-            targets, _ = collect_link_targets(tk_src, qt_plugins_dir=qt_plugins_dir)
-            scan_list = list(targets) + [Path(p) for p in shims.values()]
+            shim_paths = [Path(p) for p in shims.values() if p not in checked_shims]
+            checked_shims.update(str(p) for p in shim_paths)
+            if _pass == 0:
+                jobs = [(str(p), True) for p in full_check_set] + [(str(p), False) for p in fast_check_set]
+                jobs += [(str(p), True) for p in shim_paths]
+                scan_for_origin = full_check_set + fast_check_set + shim_paths
+            else:
+                if not shim_paths:
+                    break
+                jobs = [(str(p), True) for p in shim_paths]
+                scan_for_origin = shim_paths
+
             candidates: set[str] = set()
+            leaked: set[str] = set()
             internal_undefs: list[tuple[str, str]] = []
 
-            for tgt in scan_list:
-                if not tgt.exists():
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                for _tgt, parsed in pool.map(run_ldd_one, jobs):
+                    candidates.update(parsed["not_found"])
+                    candidates.update(parsed["ver_mismatch_host_libs"])
+                    candidates.update(parsed["undef_host_libs"])
+                    leaked.update(parsed["leaked_opt_libs"])
+                    internal_undefs.extend(parsed["undef_internal_syms"])
+
+            # Only carry forward RUNPATH-leaked libs if the host is missing them or has an older version.
+            for soname in sorted(leaked):
+                if soname in tried or soname in internal_subdir_libs or is_core_system_lib(soname):
                     continue
-                cp = run_cmd(["ldd", "-r", str(tgt)], env={"LD_LIBRARY_PATH": ld_check})
-                parsed = parse_ldd_output((cp.stdout or "") + "\n" + (cp.stderr or ""), tk_prefixes)
-                candidates.update(parsed["not_found"])
-                candidates.update(parsed["ver_mismatch_host_libs"])
-                candidates.update(parsed["undef_host_libs"])
-                internal_undefs.extend(parsed["undef_internal_syms"])
+                if (tk_src / "lib" / soname).exists():
+                    continue
+                src = resolve_shim_source(soname)
+                if src and host_needs_shim(soname, src):
+                    candidates.add(soname)
 
             # If an internal Tokamak binary/lib has an undefined symbol (e.g. dolphin needing newer libKF6ConfigWidgets),
             # locate which direct DT_NEEDED library in BASE_MNT (or previous /opt/tokamak/lib) defines it.
@@ -1270,12 +1506,15 @@ def plan_compat_layer(
                     by_consumer.setdefault(consumer, set()).add(sym)
                 for consumer, syms in by_consumer.items():
                     for needed_lib in read_elf_abi(consumer)["needed"]:
-                        if needed_lib in tried or is_core_system_lib(needed_lib) or (tk_src / "lib" / needed_lib).exists():
+                        if (
+                            needed_lib in tried
+                            or needed_lib in internal_subdir_libs
+                            or is_core_system_lib(needed_lib)
+                            or (tk_src / "lib" / needed_lib).exists()
+                        ):
                             continue
-                        src = resolve_lib_in_root(base_mnt, needed_lib, base_subdirs) if base_mnt is not None else ""
-                        if not src and (OPT_DIR / "lib").is_dir():
-                            src = resolve_lib_in_root(OPT_DIR / "lib", needed_lib)
-                        if src and any(lib_defines_symbol(src, s) for s in syms):
+                        src = resolve_shim_source(needed_lib)
+                        if src and any(s in get_defined_syms(src) for s in syms):
                             candidates.add(needed_lib)
 
             # Files inside base_mnt resolve $ORIGIN back to base_mnt/usr/lib,
@@ -1283,25 +1522,21 @@ def plan_compat_layer(
             if base_mnt is not None:
                 base_real = os.path.realpath(str(base_mnt))
                 base_prefix = base_real if base_real.endswith(os.sep) else base_real + os.sep
-                for tgt in scan_list:
+                for tgt in scan_for_origin:
                     if not os.path.realpath(str(tgt)).startswith(base_prefix):
                         continue
                     for dep in read_elf_abi(tgt)["needed"]:
-                        if dep in tried or is_core_system_lib(dep):
+                        if dep in tried or dep in internal_subdir_libs or is_core_system_lib(dep):
                             continue
                         if (tk_src / "lib" / dep).exists() or find_host_lib(dep, host["libdir"]):
                             continue
                         candidates.add(dep)
 
             for soname in sorted(candidates):
-                if not soname or soname in tried or is_core_system_lib(soname):
+                if not soname or soname in tried or soname in internal_subdir_libs or is_core_system_lib(soname):
                     continue
                 tried.add(soname)
-                src = ""
-                if base_mnt is not None:
-                    src = resolve_lib_in_root(base_mnt, soname, base_subdirs)
-                if not src and (OPT_DIR / "lib").is_dir():
-                    src = resolve_lib_in_root(OPT_DIR / "lib", soname)
+                src = resolve_shim_source(soname)
                 if src:
                     queue_shim(soname, src)
                     link_into_tmp(soname, src)
@@ -1376,15 +1611,22 @@ def patch_tokamak_session_files(stage_dir: Path, host: dict, compat_mode: str) -
         if helper and helper != "/usr/lib/plasma-dbus-run-session-if-needed":
             text = text.replace("/usr/lib/plasma-dbus-run-session-if-needed", helper)
 
+        # Read release hash from our state file so KDE caches reset on version changes
+        old_rel = "N=$(sed -n 's/^TOKAMAK_RELEASE=//p' /usr/lib/extension-release.d/extension-release.tokamak)"
+        new_rel = "N=$(sed -n 's/^sha256=//p' /opt/tokamak/.tokamak-session-state 2>/dev/null)"
+        if old_rel in text:
+            text = text.replace(old_rel, new_rel, 1)
+
         qt_plug_line = "export QT_PLUGIN_PATH=$P/lib/plugins:$P/lib/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
         qt_qml_line = "export QML_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml${QML_IMPORT_PATH:+:$QML_IMPORT_PATH}"
+        qt_qml2_line = "export QML2_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml${QML2_IMPORT_PATH:+:$QML2_IMPORT_PATH}"
 
         if compat_mode == "isolated-qt":
             # Do not inherit or append incompatible host Qt plugin/QML dirs
             text = text.replace(qt_plug_line, "export QT_PLUGIN_PATH=$P/lib/plugins:$P/lib/qt6/plugins")
             text = text.replace(qt_qml_line, "export QML_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml")
-            # Register all Tokamak D-Bus services so dbus-broker doesn't launch host
-            # binaries (like ksmserver-logout-greeter) against /opt/tokamak/lib.
+            text = text.replace(qt_qml2_line, "export QML2_IMPORT_PATH=$P/lib/qml:$P/lib/qt6/qml")
+            # Register all Tokamak D-Bus services on older builds that only copy KOnlineAccounts
             old_cleanup = '  rm -f "$B"/org.kde{,.private}.KOnlineAccounts.service'
             new_cleanup = (
                 '  if [ -f "$XDG_RUNTIME_DIR/tokamak-dbus-services" ]; then\n'
@@ -1416,6 +1658,7 @@ def patch_tokamak_session_files(stage_dir: Path, host: dict, compat_mode: str) -
                 text = text.replace(qt_plug_line, f"{qt_plug_line}:{host['qt_plugins']}")
             if host["qt_qml"] and host["qt_qml"] != "/usr/lib/qt6/qml" and host["qt_qml"] not in text:
                 text = text.replace(qt_qml_line, f"{qt_qml_line}:{host['qt_qml']}")
+                text = text.replace(qt_qml2_line, f"{qt_qml2_line}:{host['qt_qml']}")
 
         sess.write_text(text, encoding="utf-8")
         os.chmod(sess, 0o755)
@@ -1441,7 +1684,7 @@ def apply_selinux_labels() -> None:
 
 
 def copy_user_assets(src_root: Path, user_data: Path, user_home: Path) -> None:
-    for rel in ("icons", "color-schemes", "plasma/desktoptheme", "plasma/look-and-feel", "union/styles"):
+    for rel in ("icons", "color-schemes", "plasma/desktoptheme", "plasma/look-and-feel", "union/styles", "wallpapers", "fonts"):
         (user_data / rel).mkdir(parents=True, exist_ok=True)
 
     def copy_tree_writable(src: Path, dst: Path) -> None:
@@ -1477,6 +1720,14 @@ def copy_user_assets(src_root: Path, user_data: Path, user_home: Path) -> None:
 
     for d in (src_root / "share/union/styles").glob("tokamak*"):
         copy_tree_writable(d, user_data / "union/styles" / d.name)
+
+    for d in (src_root / "share/wallpapers").glob("Glass*"):
+        copy_tree_writable(d, user_data / "wallpapers" / d.name)
+
+    if (src_root / "share/fonts/tokamak").is_dir():
+        copy_tree_writable(src_root / "share/fonts/tokamak", user_data / "fonts/tokamak")
+        if shutil.which("fc-cache"):
+            run_cmd(["fc-cache", "-f", str(user_data / "fonts/tokamak")], env={"HOME": str(user_home)})
 
     if shutil.which("kbuildsycoca6"):
         run_cmd(["kbuildsycoca6", "--noincremental"], env={"HOME": str(user_home)})
@@ -1526,6 +1777,9 @@ def stage_to_opt_new(
         log("Carrying forward isolated Qt 6 plugins and QML runtime from /opt/tokamak/lib/qt6/...")
         copy_qt_runtime_trees(OPT_DIR / "lib/qt6", OPT_NEW / "lib/qt6", curated=False)
         run_cmd(["chown", "-R", "root:root", str(OPT_NEW / "lib/qt6")], check=True)
+
+    if (OPT_NEW / "bin/kwin_wayland").is_file() and shutil.which("setcap"):
+        run_cmd(["setcap", "cap_sys_nice=ep", str(OPT_NEW / "bin/kwin_wayland")])
 
     patch_tokamak_session_files(OPT_NEW, host, plan["mode"])
     write_state_file(OPT_NEW, meta)
@@ -1595,6 +1849,7 @@ rm -f /run/tokamak-apply-swap.sh
 
 def privileged_apply(job_file: Path) -> int:
     """Single-elevation root worker: mount image, check ABI, stage, swap or arm logout swap."""
+    Path(f"{job_file}.started").touch()
     job = json.loads(job_file.read_text(encoding="utf-8"))
     image_path = Path(job["image_path"])
     img_type = job["img_type"]
@@ -1663,7 +1918,7 @@ def privileged_apply(job_file: Path) -> int:
         if not tk_src.is_dir() or not desktop_src.is_file():
             die("Invalid Tokamak image: missing /opt/tokamak or tokamak.desktop.")
 
-        tk_req = inspect_tokamak_requirements(tk_src)
+        tk_req = inspect_tokamak_requirements(tk_src, base_mnt)
         if tk_req["has_style"]:
             log("Tokamak visual style: included in this build.")
         else:
@@ -1698,13 +1953,17 @@ def privileged_apply(job_file: Path) -> int:
         else:
             log(f"Compatibility mode: isolated-qt ({reason})")
             if base_mnt is None and not reuse_existing:
+                update_hint = ""
+                if host["pkg_manager"] == "pacman" and host["qt_priv_abi"] == "Qt_6_PRIVATE_API":
+                    update_hint = "  Fastest fix: run 'sudo pacman -Syu' to match Qt, then re-run this command.\n"
                 msg = (
-                    "Standalone .raw (~545 MB) cannot link against this host's Qt 6 libraries/plugins "
+                    "Standalone .raw (~560 MB) cannot link against this host's Qt 6 libraries/plugins "
                     f"({reason}).\n"
-                    "  Fix: Download the full Tokamak KDE Linux ISO once from https://nicco.love/tokamak/#desktop\n"
+                    f"{update_hint}"
+                    "  Or download the full Tokamak ISO once from https://tokam.ac/\n"
                     "       and run: ./install.sh /path/to/tokamak-kde-linux_*.iso\n"
                     "  install.sh will bundle the matching Qt 6 runtime strictly inside /opt/tokamak/ (never touching /usr).\n"
-                    "  Future './install.sh --update' (~545 MB) runs will reuse it automatically."
+                    "  Future './install.sh --update' runs will reuse it automatically."
                 )
                 if not force and not dry_run:
                     die(msg)
@@ -1751,7 +2010,7 @@ set -eu
 SRC_ROOT=/opt/tokamak
 TARGET_DATA={sh_quote(str(user_data))}
 TARGET_HOME={sh_quote(str(user_home))}
-mkdir -p "$TARGET_DATA/icons" "$TARGET_DATA/color-schemes" "$TARGET_DATA/plasma/desktoptheme" "$TARGET_DATA/plasma/look-and-feel" "$TARGET_DATA/union/styles"
+mkdir -p "$TARGET_DATA/icons" "$TARGET_DATA/color-schemes" "$TARGET_DATA/plasma/desktoptheme" "$TARGET_DATA/plasma/look-and-feel" "$TARGET_DATA/union/styles" "$TARGET_DATA/wallpapers" "$TARGET_DATA/fonts"
 copy_dir() {{ [ -d "$1" ] || return 0; rm -rf "$2"; cp -a "$1" "$2"; chmod -R u+w "$2"; }}
 copy_dir "$SRC_ROOT/share/icons/tokamak" "$TARGET_DATA/icons/tokamak"
 [ -d "$TARGET_DATA/icons/tokamak" ] && command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f "$TARGET_DATA/icons/tokamak" >/dev/null 2>&1 || true
@@ -1759,6 +2018,8 @@ copy_dir "$SRC_ROOT/share/plasma/desktoptheme/union" "$TARGET_DATA/plasma/deskto
 for f in "$SRC_ROOT"/share/color-schemes/Tokamak*.colors; do [ -f "$f" ] || continue; cp -a "$f" "$TARGET_DATA/color-schemes/"; chmod u+w "$TARGET_DATA/color-schemes/$(basename "$f")"; done
 for d in "$SRC_ROOT"/share/plasma/look-and-feel/org.kde.tokamak*.desktop; do copy_dir "$d" "$TARGET_DATA/plasma/look-and-feel/$(basename "$d")"; done
 for d in "$SRC_ROOT"/share/union/styles/tokamak*; do copy_dir "$d" "$TARGET_DATA/union/styles/$(basename "$d")"; done
+for d in "$SRC_ROOT"/share/wallpapers/Glass*; do copy_dir "$d" "$TARGET_DATA/wallpapers/$(basename "$d")"; done
+if [ -d "$SRC_ROOT/share/fonts/tokamak" ]; then copy_dir "$SRC_ROOT/share/fonts/tokamak" "$TARGET_DATA/fonts/tokamak"; HOME="$TARGET_HOME" command -v fc-cache >/dev/null 2>&1 && fc-cache -f "$TARGET_DATA/fonts/tokamak" >/dev/null 2>&1 || true; fi
 HOME="$TARGET_HOME"; export HOME
 command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
 """,
@@ -1799,17 +2060,20 @@ command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/
 
 def run_privileged_self(job: dict) -> int:
     py_path = os.environ.get("TOKAMAK_PY_PATH") or os.path.abspath(sys.argv[0])
-    with tempfile.NamedTemporaryFile("w", prefix="tokamak-job.", suffix=".json", delete=False, encoding="utf-8") as tf:
-        json.dump(job, tf)
-        job_path = tf.name
+    # Put job.json and .started in a user-owned dir (no sticky bit) so cleanup can always unlink both.
+    job_dir = Path(tempfile.mkdtemp(prefix="tokamak-job-"))
+    job_path = job_dir / "job.json"
+    started = Path(f"{job_path}.started")
+    job_path.write_text(json.dumps(job), encoding="utf-8")
     try:
-        cmd = [sys.executable, py_path, "--internal-privileged-apply", job_path]
+        cmd = [sys.executable, py_path, "--internal-privileged-apply", str(job_path)]
         if os.geteuid() == 0:
             return subprocess.run(cmd).returncode
         if (sys.stdin.isatty() or sys.stdout.isatty()) and shutil.which("sudo"):
             rc = subprocess.run(["sudo", *cmd]).returncode
-            if rc == 0:
-                return 0
+            # Don't retry with pkexec if sudo actually launched the worker and it exited on purpose.
+            if rc == 0 or started.exists():
+                return rc
             if shutil.which("pkexec"):
                 return subprocess.run(["pkexec", *cmd]).returncode
             return rc
@@ -1820,7 +2084,7 @@ def run_privileged_self(job: dict) -> int:
         die("Neither sudo nor pkexec is available.")
         return 1
     finally:
-        Path(job_path).unlink(missing_ok=True)
+        shutil.rmtree(job_dir, ignore_errors=True)
 
 
 # --- User-facing commands: timer, check, verify, report, uninstall ------------
@@ -2022,10 +2286,11 @@ def cmd_verify() -> int:
         vfail = True
 
     expected_mode, reason = decide_compat_mode(host, tk_req)
+    tk_qt_label = tk_req["qt_ver"] or (f">={tk_req['qt_min_minor']}" if tk_req.get("qt_min_minor") else "host")
     if expected_mode == "native":
-        ok(f"Qt ABI match: Tokamak {tk_req['qt_ver']} ({tk_req['qt_priv_abi']}) == Host {host['qt_ver']} ({host['qt_priv_abi']})")
+        ok(f"Qt ABI match: Tokamak {tk_qt_label} ({tk_req['qt_priv_abi'] or 'public'}) == Host {host['qt_ver']} ({host['qt_priv_abi']})")
     elif mode == "isolated-qt" and compat.get("qt_ver") == tk_req["qt_ver"]:
-        ok(f"Isolated Qt 6 runtime active for {tk_req['qt_ver']} ({reason})")
+        ok(f"Isolated Qt 6 runtime active for {tk_qt_label} ({reason})")
     else:
         warn(f"Qt ABI mismatch ({reason}) and no matching isolated Qt 6 runtime is installed.")
         vfail = True
@@ -2160,7 +2425,7 @@ def cmd_report() -> int:
             m_db = re.search(r"(/\S*plasma-dbus-run-session-if-needed)", stxt)
             out.append(f"tokamak_session_helper={m_db.group(1) if m_db else 'none'}")
             for line in stxt.splitlines():
-                if line.startswith(("export QT_PLUGIN_PATH=", "export QML_IMPORT_PATH=")):
+                if line.startswith(("export QT_PLUGIN_PATH=", "export QML_IMPORT_PATH=", "export QML2_IMPORT_PATH=")):
                     out.append(f"tokamak_session_{line.split()[1].split('=')[0].lower()}={line}")
         if host["selinux"] not in ("Disabled", "unavailable") and shutil.which("ls"):
             cp_z = run_cmd(["ls", "-Zd", str(OPT_DIR), str(sess), str(OPT_DIR / "lib"), str(DESKTOP_ENTRY)])

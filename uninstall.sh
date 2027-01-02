@@ -90,7 +90,14 @@ if [[ "$KEEP_USER_ASSETS" -eq 0 ]]; then
            "$USER_DATA_DIR/plasma/look-and-feel/org.kde.tokamak.desktop" \
            "$USER_DATA_DIR/plasma/look-and-feel/org.kde.tokamakdark.desktop" \
            "$USER_DATA_DIR/union/styles/tokamak" \
-           "$USER_DATA_DIR/union/styles/tokamak-rtl"
+           "$USER_DATA_DIR/union/styles/tokamak-rtl" \
+           "$USER_DATA_DIR/wallpapers/GlassBlue" \
+           "$USER_DATA_DIR/wallpapers/GlassDawn" \
+           "$USER_DATA_DIR/wallpapers/GlassGreen" \
+           "$USER_DATA_DIR/wallpapers/GlassRed" \
+           "$USER_DATA_DIR/wallpapers/GlassTokamak" \
+           "$USER_DATA_DIR/fonts/tokamak"
+    command -v fc-cache >/dev/null 2>&1 && fc-cache -f >/dev/null 2>&1 || true
     command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
 fi
 
